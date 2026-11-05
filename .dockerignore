@@ -1,0 +1,11 @@
+# Context is the repo root (see docker-compose.yml). This file, not
+# dockerfiles/.dockerignore, is what Compose uses.
+.git
+.cursor
+.venv
+**/__pycache__
+**/*.pyc
+**/.ipynb_checkpoints
+dist/macos
+dist/linux_aarch64
+docs
