@@ -4,20 +4,55 @@
   python -m Agents.MyAgent.training.parallel_train --store runs/parallel --mode offline
   python -m Agents.MyAgent.training.parallel_train --store runs/rl --mode fight \\
       --finetune-cycles 3 --finetune-steps-per-phase 50
+
+収集プロセスは 1 本につきスレッド 1。本数の既定は、学習ありなら全コアから 1 を引いた数。
 """
 
 from __future__ import annotations
 
+import os
+
+
+def _apply_thread_env() -> None:
+    """子プロセスの import より前に、OpenMP のスレッド数を固定する。"""
+    if os.environ.get("MYAGENT_PIN_THREADS") == "1":
+        count = "1"
+    else:
+        count = os.environ.get("MYAGENT_LEARNER_THREADS")
+        if not count:
+            return
+    for key in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        os.environ[key] = count
+
+
+_apply_thread_env()
+
 import argparse
 import multiprocessing as mp
-import os
 import time
 
 from Agents.MyAgent.training.collector import CollectorConfig, EpisodeCollector
 from Agents.MyAgent.training.curriculum import load_curriculum, resolve_finetune_cycles
 from Agents.MyAgent.training.envs.missile_evasion import build_evasion_frames
 from Agents.MyAgent.training.envs.scripted_micro import mutate_frames_for_phase
+import torch
+
 from Agents.MyAgent.training.learner_worker import LearnerConfig, LearnerWorker
+
+
+def available_cpus() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, os.cpu_count() or 1)
+
+
+def _limit_torch_threads(count: int) -> None:
+    torch.set_num_threads(max(1, int(count)))
+    try:
+        torch.set_num_interop_threads(1)
+    except RuntimeError:
+        pass
 
 
 def _own(time_s: float = 0.0):
@@ -62,6 +97,7 @@ def collector_main(
     offline_rounds: int,
     phase_hint: str = "collect",
 ) -> None:
+    _limit_torch_threads(1)
     config = CollectorConfig(store_root=store_root, mode=mode, source=source, phase=phase_hint)
     collector = EpisodeCollector(config)
     if mode == "offline":
@@ -81,15 +117,15 @@ def collector_main(
             elif phase in ("p2_micro", "p4_micro"):
                 frames = [mutate_frames_for_phase(ep, phase, rng=None) for ep in base]
             collector.collect_offline(frames)
-            time.sleep(0.2)
         return
     collector.config.source = source
     while True:
         curriculum = load_curriculum(store_root)
         if curriculum is not None:
             collector.config.phase = curriculum.active_subphase()
-        collector.collect_fight_once()
-        time.sleep(0.5)
+        written = collector.collect_fight_once()
+        if written is None:
+            time.sleep(1.0)
 
 
 def learner_main(
@@ -99,13 +135,16 @@ def learner_main(
     finetune_cycles: int,
     finetune_steps_per_phase: int,
     start_phase: str,
+    batch_episodes: int,
 ) -> None:
+    _limit_torch_threads(int(os.environ.get("MYAGENT_LEARNER_THREADS", "2")))
     worker = LearnerWorker(
         LearnerConfig(
             store_root=store_root,
             rule_fraction=rule_fraction,
             min_episodes_before_train=1,
             max_updates=updates,
+            batch_episodes=batch_episodes,
             sleep_s=0.2,
             finetune_cycles=finetune_cycles,
             finetune_steps_per_phase=finetune_steps_per_phase,
@@ -131,6 +170,10 @@ def parse_args():
     parser.add_argument("--finetune-steps-per-phase", type=int, default=10)
     parser.add_argument("--start-phase", default="bc",
                         help="開始位相（テスト用）。本番は bc から")
+    parser.add_argument("--num-collectors", type=int, default=None,
+                        help="収集プロセス数。未指定時は、学習も動かすなら全コア-1、収集のみなら全コア")
+    parser.add_argument("--batch-episodes", type=int, default=32,
+                        help="学習 1 回が読むエピソード数")
     return parser.parse_args()
 
 
@@ -138,33 +181,45 @@ def main():
     args = parse_args()
     os.makedirs(args.store, exist_ok=True)
     finetune_cycles = resolve_finetune_cycles(args.finetune_cycles)
+    cores = available_cpus()
+    if args.num_collectors is None:
+        reserve = 0 if args.collector_only else 1
+        num_collectors = max(1, cores - reserve)
+    else:
+        num_collectors = max(1, args.num_collectors)
     ctx = mp.get_context("spawn")
     procs = []
     if not args.learner_only:
-        procs.append(
-            ctx.Process(
-                target=collector_main,
-                args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase),
-                name="collector",
+        os.environ["MYAGENT_PIN_THREADS"] = "1"
+        for index in range(num_collectors):
+            procs.append(
+                ctx.Process(
+                    target=collector_main,
+                    args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase),
+                    name=f"collector-{index}",
+                )
             )
-        )
+        for proc in procs:
+            proc.start()
+        os.environ.pop("MYAGENT_PIN_THREADS", None)
     if not args.collector_only:
-        procs.append(
-            ctx.Process(
-                target=learner_main,
-                args=(
-                    args.store,
-                    args.learner_updates,
-                    args.rule_fraction,
-                    finetune_cycles,
-                    args.finetune_steps_per_phase,
-                    args.start_phase,
-                ),
-                name="learner",
-            )
+        os.environ["MYAGENT_LEARNER_THREADS"] = "2"
+        learner = ctx.Process(
+            target=learner_main,
+            args=(
+                args.store,
+                args.learner_updates,
+                args.rule_fraction,
+                finetune_cycles,
+                args.finetune_steps_per_phase,
+                args.start_phase,
+                args.batch_episodes,
+            ),
+            name="learner",
         )
-    for proc in procs:
-        proc.start()
+        learner.start()
+        procs.append(learner)
+        os.environ.pop("MYAGENT_LEARNER_THREADS", None)
     for proc in procs:
         proc.join()
 

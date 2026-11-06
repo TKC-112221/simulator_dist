@@ -58,14 +58,25 @@ class StochasticMicroPolicy(nn.Module):
         self.net = micro_net
         self.head = DiagonalGaussianHead(action_dim, init_std=init_std)
 
-    def mean(self, features: torch.Tensor) -> torch.Tensor:
-        return self.net(features)
+    def mean(
+        self,
+        features: torch.Tensor,
+        history_seq: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.net(features, history_seq, lengths)
 
-    def act(self, features: torch.Tensor) -> PolicySample:
-        return self.head.sample(self.mean(features))
+    def act(self, features: torch.Tensor, history_seq: torch.Tensor | None = None) -> PolicySample:
+        return self.head.sample(self.mean(features, history_seq))
 
-    def evaluate(self, features: torch.Tensor, action: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.head.evaluate(self.mean(features), action)
+    def evaluate(
+        self,
+        features: torch.Tensor,
+        action: torch.Tensor,
+        history_seq: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.head.evaluate(self.mean(features, history_seq, lengths), action)
 
 
 class StochasticMacroPolicy(nn.Module):
@@ -74,17 +85,29 @@ class StochasticMacroPolicy(nn.Module):
         self.net = macro_net
         self.head = DiagonalGaussianHead(action_dim, init_std=init_std)
 
-    def mean(self, features: torch.Tensor, comms: torch.Tensor) -> torch.Tensor:
-        return self.net(features, comms)
+    def mean(
+        self,
+        features: torch.Tensor,
+        comms: torch.Tensor,
+        comm_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return self.net(features, comms, comm_mask=comm_mask)
 
     def act(self, features: torch.Tensor, comms: torch.Tensor) -> PolicySample:
         return self.head.sample(self.mean(features, comms))
 
     def evaluate(
-        self, features: torch.Tensor, comms: torch.Tensor, action: torch.Tensor
+        self,
+        features: torch.Tensor,
+        comms: torch.Tensor,
+        action: torch.Tensor,
+        comm_mask: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.head.evaluate(self.mean(features, comms), action)
+        return self.head.evaluate(self.mean(features, comms, comm_mask), action)
 
 
-def as_tensor(array, dtype=torch.float32) -> torch.Tensor:
-    return torch.as_tensor(np.asarray(array, dtype=np.float64), dtype=dtype)
+def as_tensor(array, dtype=torch.float32, device=None) -> torch.Tensor:
+    tensor = torch.as_tensor(np.asarray(array, dtype=np.float64), dtype=dtype)
+    if device is not None and tensor.device != torch.device(device):
+        tensor = tensor.to(device)
+    return tensor

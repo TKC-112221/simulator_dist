@@ -109,18 +109,34 @@ class SharedReplayStore:
         while len(chosen) < count and (rule_paths or self_paths):
             pool = self_paths or rule_paths
             chosen.append(pool[int(rng.integers(0, len(pool)))])
-        return [self.load_episode(path) for path in chosen[:count]]
+        # 収集側が容量超過でファイルを消すと、一覧の直後に開くと消えている。
+        episodes = []
+        seen = set()
+        for path in list(chosen[:count]) + rule_paths + self_paths:
+            if path in seen:
+                continue
+            seen.add(path)
+            try:
+                episodes.append(self.load_episode(path))
+            except (FileNotFoundError, json.JSONDecodeError):
+                continue
+            if len(episodes) >= count:
+                break
+        return episodes
 
-    def publish_checkpoint(self, state_dict: dict, policy_version: str) -> str:
+    def publish_checkpoint(self, state_dict: dict, policy_version: str, extra: dict | None = None) -> str:
         import torch
 
         version = str(policy_version)
+        payload = {"state_dict": state_dict, "policy_version": version, "ts": time.time()}
+        if extra:
+            payload.update(extra)
         path = os.path.join(self.checkpoint_dir, f"{version}.pt")
-        torch.save({"state_dict": state_dict, "policy_version": version, "ts": time.time()}, path)
+        torch.save(payload, path)
         current = os.path.join(self.checkpoint_dir, "current.pt")
         version_path = os.path.join(self.checkpoint_dir, "version.txt")
         temp = current + ".tmp"
-        torch.save({"state_dict": state_dict, "policy_version": version, "ts": time.time()}, temp)
+        torch.save(payload, temp)
         os.replace(temp, current)
         with open(version_path, "w", encoding="utf-8") as handle:
             handle.write(version)

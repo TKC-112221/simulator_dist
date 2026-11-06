@@ -31,9 +31,19 @@ def finetune_checkpoint_name(cycle: int) -> str:
     return f"finetune-c{int(cycle)}"
 
 
+def _cpu_state(blob):
+    import torch
+
+    if isinstance(blob, torch.Tensor):
+        return blob.detach().cpu()
+    if isinstance(blob, dict):
+        return {key: _cpu_state(value) for key, value in blob.items()}
+    return blob
+
+
 def save_finetune_checkpoint(store, substitute, cycle: int) -> str:
     version = finetune_checkpoint_name(cycle)
-    return store.publish_checkpoint(substitute.state_dict(), version)
+    return store.publish_checkpoint(_cpu_state(substitute.state_dict()), version)
 
 
 def describe_finetune(state: CurriculumState) -> dict:

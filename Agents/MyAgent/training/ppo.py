@@ -18,7 +18,7 @@ class PPOConfig:
     gamma: float = 0.99
     lam: float = 0.95
     epochs: int = 4
-    minibatch: int = 32
+    minibatch: int = 256
 
 
 def compute_gae(

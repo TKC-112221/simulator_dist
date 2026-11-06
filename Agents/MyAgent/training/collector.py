@@ -16,8 +16,9 @@ import torch
 
 from Agents.MyAgent.agent import LearnedSubstitute
 from Agents.MyAgent.training.bc import BehaviorCloningTrainer, collect_bc_episode_with_features
-from Agents.MyAgent.training.recording import TrajectoryBuffer
+from Agents.MyAgent.training.recording import MetricsLogger, TrajectoryBuffer
 from Agents.MyAgent.training.rollout import collect_micro_rl_episode
+from Agents.MyAgent.training.outcomes import stamp_terminal
 from Agents.MyAgent.training.runtime_sink import FightEpisodeSink, install_sink
 from Agents.MyAgent.training.shared_buffer import SharedReplayStore
 
@@ -50,6 +51,7 @@ class EpisodeCollector:
             max_episodes=config.max_episodes,
             max_bytes=config.max_bytes,
         )
+        self.events = MetricsLogger(os.path.join(config.store_root, "collector", "events.jsonl"))
 
     def collect_offline(self, frame_episodes: list[list[dict]], count: int | None = None) -> int:
         """オフラインフレームから軌道を書く。ミクロ RL 位相では確率的ロールアウト。"""
@@ -106,6 +108,7 @@ class EpisodeCollector:
             checkpoint = None
 
         os.environ["MYAGENT_RECORD"] = "1"
+        os.environ["MYAGENT_PHASE"] = self.config.phase
         if source == "selfplay" and checkpoint:
             os.environ["MYAGENT_CHECKPOINT"] = checkpoint
             os.environ.pop("MYAGENT_FORCE_RULE", None)
@@ -152,6 +155,8 @@ class EpisodeCollector:
         )
         install_sink(sink)
         path = None
+        winner = ""
+        self._note("fight_begin", source=source)
         try:
             fighting = Fight(match_info)
             fighting.make_matchInfo()
@@ -168,12 +173,52 @@ class EpisodeCollector:
                         "error": detail.get("error"),
                     }
                 )
+                stamp_terminal(episode)
                 path = self.store.add_episode(episode)
+                self._note(
+                    "saved",
+                    source=episode.source,
+                    steps=float(len(episode.steps)),
+                    winner=str(winner),
+                )
+            else:
+                self._note("empty_episode", source=source, winner=str(winner))
+        except Exception as exc:
+            self._note("error", source=source, error=f"{type(exc).__name__}: {exc}")
+            raise
         finally:
             install_sink(None)
             os.environ.pop("MYAGENT_RECORD", None)
             os.environ.pop("MYAGENT_FORCE_RULE", None)
+            os.environ.pop("MYAGENT_PHASE", None)
+        self._collect_scripted_micro()
         return path
+
+    def _note(self, event: str, **metrics) -> None:
+        """試合の開始と保存を、学習更新を待たずに collector/events.jsonl へ出す。"""
+        try:
+            self.events.log(self.config.phase, 0, event=event, **metrics)
+            detail = " ".join(f"{key}={value}" for key, value in metrics.items())
+            print(f"collector event={event} phase={self.config.phase} {detail}".rstrip(), flush=True)
+        except Exception:
+            return
+
+    def _collect_scripted_micro(self) -> None:
+        """P1–P4 はフル対戦の前に、行動が次状態へ効く短い軌道も積む。"""
+        phase = self.config.phase
+        if phase not in {"p1_micro", "p2_micro", "p3_micro", "p4_micro"}:
+            return
+        from Agents.MyAgent.architecture.test_dataflow import calm_frame
+        from Agents.MyAgent.training.envs.missile_evasion import build_evasion_frames
+        from Agents.MyAgent.training.envs.scripted_micro import mutate_frames_for_phase
+
+        if phase == "p3_micro":
+            frames = build_evasion_frames(length=6, seed=0)
+        else:
+            base = [calm_frame(time=0.0)]
+            frames = mutate_frames_for_phase(base, phase)
+            frames = frames + [calm_frame(time=float(index)) for index in range(1, 6)]
+        self.collect_offline([frames])
 
     def run_forever(self, idle_sleep_s: float = 1.0) -> None:
         """Collector プロセスのメインループ。"""

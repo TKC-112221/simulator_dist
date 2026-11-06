@@ -24,6 +24,7 @@ from Agents.MyAgent.agent import (
     parse_step,
     step_dim,
 )
+from Agents.MyAgent.training.outcomes import attach_future
 from Agents.MyAgent.training.recording import TrajectoryBuffer, serialize_pipeline_step
 
 
@@ -113,6 +114,14 @@ class BehaviorCloningTrainer:
         self.teacher = build_rule_based_pipeline(self.config)
         self.optim = torch.optim.Adam(self.substitute.parameters(), lr=lr)
 
+    def _device(self) -> torch.device:
+        return self.substitute.parameters()[0].device
+
+    def _f32(self, value) -> torch.Tensor:
+        tensor = torch.as_tensor(np.asarray(value, dtype=np.float64), dtype=torch.float32)
+        device = self._device()
+        return tensor if tensor.device == device else tensor.to(device)
+
     def fit_steps(self, steps, epochs: int = 1, batch_size: int = 32) -> dict[str, float]:
         usable = [step for step in steps if step.teacher is not None and step.features]
         if not usable:
@@ -139,34 +148,32 @@ class BehaviorCloningTrainer:
             teacher = step.teacher
             feats = step.features or {}
             if "history" in feats and "local" in feats and "prediction" in teacher:
-                history_t = torch.as_tensor(np.asarray(feats["history"], dtype=np.float64), dtype=torch.float32)
+                history_t = self._f32(feats["history"])
                 local = np.asarray(feats["local"], dtype=np.float64)
                 if local.size == 0:
                     continue
-                local_t = torch.as_tensor(local.reshape(-1, LOCAL_DIM), dtype=torch.float32)
+                local_t = self._f32(local.reshape(-1, LOCAL_DIM))
                 pred = self.substitute.predictor.net(history_t, local_t)
-                target = torch.as_tensor(np.asarray(teacher["prediction"], dtype=np.float64), dtype=torch.float32)
+                target = self._f32(teacher["prediction"])
                 target = target.reshape_as(pred)
                 piece = torch.mean((pred - target) ** 2)
                 total = piece if total is None else total + piece
                 count += 1
             if "danger" in feats and "danger" in teacher:
-                flat = torch.as_tensor(np.asarray(feats["danger"], dtype=np.float64), dtype=torch.float32)
+                flat = self._f32(feats["danger"])
                 tokens = feats.get("entity_tokens")
                 mask = feats.get("entity_mask")
                 scalars = feats.get("danger_scalars")
                 kwargs = {"features": flat}
                 if tokens is not None and np.asarray(tokens).size:
                     tok = np.asarray(tokens, dtype=np.float64).reshape(-1, LOCAL_DIM)
-                    kwargs["tokens"] = torch.as_tensor(tok, dtype=torch.float32)
+                    kwargs["tokens"] = self._f32(tok)
                     if mask is not None:
-                        kwargs["mask"] = torch.as_tensor(np.asarray(mask, dtype=np.float64) > 0.5)
+                        kwargs["mask"] = torch.as_tensor(np.asarray(mask, dtype=np.float64) > 0.5, device=self._device())
                     if scalars is not None:
-                        kwargs["scalars"] = torch.as_tensor(
-                            np.asarray(scalars, dtype=np.float64), dtype=torch.float32
-                        )
+                        kwargs["scalars"] = self._f32(scalars)
                 danger = self.substitute.danger_model.net(**kwargs)
-                target = torch.as_tensor(np.asarray(teacher["danger"], dtype=np.float64), dtype=torch.float32)
+                target = self._f32(teacher["danger"])
                 target = target.reshape_as(danger)
                 piece = torch.mean((danger - target) ** 2)
                 total = piece if total is None else total + piece
@@ -174,32 +181,30 @@ class BehaviorCloningTrainer:
             if "macro" in feats and "macro" in teacher:
                 comms = np.asarray(feats.get("macro_comms", np.zeros(0)), dtype=np.float64)
                 if comms.size == 0:
-                    comms_t = torch.zeros((0, 8), dtype=torch.float32)
+                    comms_t = torch.zeros((0, 8), dtype=torch.float32, device=self._device())
                 else:
-                    comms_t = torch.as_tensor(comms.reshape(-1, 8), dtype=torch.float32)
+                    comms_t = self._f32(comms.reshape(-1, 8))
                 entities = None
                 entity_mask = None
                 tokens = feats.get("entity_tokens")
                 if tokens is not None and np.asarray(tokens).size:
-                    entities = torch.as_tensor(
-                        np.asarray(tokens, dtype=np.float64).reshape(-1, LOCAL_DIM), dtype=torch.float32
-                    )
+                    entities = self._f32(np.asarray(tokens, dtype=np.float64).reshape(-1, LOCAL_DIM))
                     mask = feats.get("entity_mask")
                     if mask is not None:
-                        entity_mask = torch.as_tensor(np.asarray(mask, dtype=np.float64) > 0.5)
+                        entity_mask = torch.as_tensor(np.asarray(mask, dtype=np.float64) > 0.5, device=self._device())
                 macro = self.substitute.macro.net(
-                    torch.as_tensor(np.asarray(feats["macro"], dtype=np.float64), dtype=torch.float32),
+                    self._f32(feats["macro"]),
                     comms_t,
                     entities=entities,
                     entity_mask=entity_mask,
                 )
-                target = torch.as_tensor(np.asarray(teacher["macro"], dtype=np.float64), dtype=torch.float32)
+                target = self._f32(teacher["macro"])
                 target = target.reshape_as(macro)
                 piece = torch.mean((macro - target) ** 2)
                 total = piece if total is None else total + piece
                 count += 1
             if "micro" in feats and "micro" in teacher:
-                micro_feat = torch.as_tensor(np.asarray(feats["micro"], dtype=np.float64), dtype=torch.float32)
+                micro_feat = self._f32(feats["micro"])
                 history_seq = None
                 seq = feats.get("history_seq")
                 seq_len = feats.get("history_seq_len")
@@ -208,12 +213,9 @@ class BehaviorCloningTrainer:
                     length = int(np.asarray(seq_len).reshape(-1)[0])
                     width_i = int(np.asarray(width).reshape(-1)[0])
                     if length > 0 and width_i > 0:
-                        history_seq = torch.as_tensor(
-                            np.asarray(seq, dtype=np.float64).reshape(length, width_i),
-                            dtype=torch.float32,
-                        )
+                        history_seq = self._f32(np.asarray(seq, dtype=np.float64).reshape(length, width_i))
                 micro = self.substitute.micro.net(micro_feat, history_seq)
-                target = torch.as_tensor(np.asarray(teacher["micro"], dtype=np.float64), dtype=torch.float32)
+                target = self._f32(teacher["micro"])
                 target = target.reshape_as(micro)
                 piece = torch.mean((micro - target) ** 2)
                 total = piece if total is None else total + piece
@@ -241,4 +243,6 @@ def collect_bc_episode_with_features(
         features = attach_bc_features(history, teacher_step)
         record = serialize_pipeline_step(learner_step, teacher=teacher_step, features=features)
         episode.append(record)
+    for index in range(len(history_steps) - 1):
+        attach_future(episode.steps[index], history_steps[index], history_steps[index + 1])
     return episode

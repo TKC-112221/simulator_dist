@@ -6,6 +6,7 @@ Collector と並列で動かす。BC 必須ゲート付きで curriculum 位相�
 
 from __future__ import annotations
 
+import json
 import os
 import time
 from dataclasses import dataclass, field
@@ -23,7 +24,7 @@ from Agents.MyAgent.training.curriculum import (
     unfreeze_all,
 )
 from Agents.MyAgent.training.finetune import configure_finetune, describe_finetune, save_finetune_checkpoint
-from Agents.MyAgent.training.hindsight import PERState, expand_with_hindsight
+from Agents.MyAgent.training.hindsight import PERState
 from Agents.MyAgent.training.phase_updates import dispatch_phase_update
 from Agents.MyAgent.training.recording import MetricsLogger, TrajectoryBuffer
 from Agents.MyAgent.training.rl_policy import StochasticMacroPolicy, StochasticMicroPolicy
@@ -31,12 +32,22 @@ from Agents.MyAgent.training.shared_buffer import SharedReplayStore
 from Agents.MyAgent.training.vge import TacticalPool
 
 
+def _cpu_tree(value):
+    if isinstance(value, torch.Tensor):
+        return value.detach().cpu()
+    if isinstance(value, dict):
+        return {key: _cpu_tree(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_cpu_tree(item) for item in value)
+    return value
+
+
 @dataclass
 class LearnerConfig:
     store_root: str
     run_dir: str = ""
     rule_fraction: float = 0.2
-    batch_episodes: int = 4
+    batch_episodes: int = 32
     bc_epochs: int = 2
     sleep_s: float = 1.0
     min_episodes_before_train: int = 2
@@ -57,14 +68,19 @@ class LearnerWorker:
         self.run_dir = config.run_dir or os.path.join(config.store_root, "learner")
         os.makedirs(self.run_dir, exist_ok=True)
         self.metrics = MetricsLogger(os.path.join(self.run_dir, "metrics.jsonl"))
+        self._last_wait_log = 0.0
+        self.metrics.log("learner", 0, event="starting")
+        print("learner event=starting", flush=True)
         self.substitute = substitute or LearnedSubstitute()
         path, version = self.store.latest_checkpoint()
         loaded_bc = False
+        loaded_std = None
         if path:
             try:
                 blob = torch.load(path, map_location="cpu", weights_only=False)
                 self.substitute.load_state_dict(blob["state_dict"])
                 self.policy_version = blob.get("policy_version", version)
+                loaded_std = blob.get("policy_std")
                 loaded_bc = True
             except Exception:
                 self.policy_version = "init"
@@ -88,11 +104,48 @@ class LearnerWorker:
         if loaded_bc:
             self.curriculum.bc_ready = True
         self.updates = self.curriculum.global_updates
+        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.substitute.to(self.device)
         self.micro_policy = StochasticMicroPolicy(self.substitute.micro.net, MICRO_OUTPUT_DIM)
         self.macro_policy = StochasticMacroPolicy(self.substitute.macro.net, MACRO_OUTPUT_DIM)
+        self.micro_policy.to(self.device)
+        self.macro_policy.to(self.device)
+        self._load_policy_std(loaded_std)
         self.per = PERState(priorities={})
         pool_path = os.path.join(config.store_root, "tactical_pool.json")
         self.tactical_pool = TacticalPool.load(pool_path)
+        self._note(
+            "ready",
+            device=str(self.device),
+            buffer=float(self.store.count()),
+            rule=float(self.store.count("rule")),
+            selfplay=float(self.store.count("selfplay")),
+        )
+
+    def _note(self, event: str, **metrics) -> None:
+        """更新完了を待たず、起動・待機・読み込みを metrics.jsonl と標準出力へ出す。"""
+        phase = self.curriculum.phase if getattr(self, "curriculum", None) is not None else "learner"
+        step = int(getattr(self, "updates", 0))
+        self.metrics.log(phase, step, event=event, **metrics)
+        detail = " ".join(f"{key}={value}" for key, value in metrics.items())
+        print(f"learner event={event} step={step} phase={phase} {detail}".rstrip(), flush=True)
+
+    def _policy_std_payload(self) -> dict:
+        return {
+            "micro": self.micro_policy.head.log_std.detach().cpu().tolist(),
+            "macro": self.macro_policy.head.log_std.detach().cpu().tolist(),
+        }
+
+    def _load_policy_std(self, payload) -> None:
+        if not isinstance(payload, dict):
+            return
+        for name, policy in (("micro", self.micro_policy), ("macro", self.macro_policy)):
+            values = payload.get(name)
+            if values is None:
+                continue
+            tensor = torch.as_tensor(values, dtype=torch.float32).reshape(-1)
+            if tensor.numel() == policy.head.log_std.numel():
+                policy.head.log_std.data.copy_(tensor)
 
     def _bc_gate_ok(self) -> bool:
         if not self.curriculum.require_bc_checkpoint:
@@ -106,6 +159,7 @@ class LearnerWorker:
 
     def train_once(self) -> dict[str, float]:
         if self.curriculum.phase == "done":
+            self._note("done")
             return {"skipped": 1.0, "done": 1.0}
 
         if not self._bc_gate_ok():
@@ -119,6 +173,10 @@ class LearnerWorker:
 
         total = self.store.count()
         if total < self.config.min_episodes_before_train:
+            now = time.time()
+            if now - self._last_wait_log >= 5.0:
+                self._last_wait_log = now
+                self._note("waiting", buffer=float(total), need=float(self.config.min_episodes_before_train))
             return {"skipped": 1.0, "buffer": float(total)}
 
         active = self.curriculum.active_subphase()
@@ -128,6 +186,14 @@ class LearnerWorker:
             if self.config.prefer_recent_selfplay:
                 rule_fraction = min(rule_fraction, 0.2)
 
+        self._note(
+            "load_begin",
+            buffer=float(total),
+            rule=float(self.store.count("rule")),
+            selfplay=float(self.store.count("selfplay")),
+            batch=float(self.config.batch_episodes),
+            active_subphase=active,
+        )
         episodes = self.store.sample_episodes(
             self.config.batch_episodes,
             rule_fraction=rule_fraction,
@@ -135,18 +201,26 @@ class LearnerWorker:
         if self.config.prefer_recent_selfplay:
             recent = self.store.list_paths("selfplay")
             if recent:
-                newest = self.store.load_episode(recent[-1])
-                if all(ep.episode_id != newest.episode_id for ep in episodes):
-                    episodes[-1] = newest
+                try:
+                    newest = self.store.load_episode(recent[-1])
+                except (FileNotFoundError, json.JSONDecodeError):
+                    newest = None
+                if newest is not None and all(ep.episode_id != newest.episode_id for ep in episodes):
+                    if episodes:
+                        episodes[-1] = newest
+                    else:
+                        episodes.append(newest)
+        if not episodes:
+            self._note("skipped_missing", buffer=float(total))
+            return {"skipped": 1.0, "buffer": float(total)}
 
-        if active == "p6_hindsight":
-            episodes = expand_with_hindsight(episodes)
-
+        # 幾何反転は姿勢だけを回し特徴が元の座標系のままなので、揃うまで学習に入れない。
         buffer = TrajectoryBuffer(keep_last=max(32, len(episodes) * 4))
         for episode in episodes:
             buffer.episodes.append(episode)
             self.per.update(episode.episode_id, abs(float((episode.meta or {}).get("td_error", 1.0))))
         steps = buffer.all_steps()
+        self._note("update_begin", episodes=float(len(episodes)), steps=float(len(steps)), active_subphase=active)
 
         apply_freeze(self.substitute, self.curriculum.active_trainable())
         source_mix = "rule" if all(ep.source == "rule" for ep in episodes) else "selfplay"
@@ -179,7 +253,11 @@ class LearnerWorker:
         self.policy_version = f"u{self.updates}-{version_tag}-{int(time.time())}"
 
         if self.updates % max(self.config.publish_every, 1) == 0:
-            self.store.publish_checkpoint(self.substitute.state_dict(), self.policy_version)
+            self.store.publish_checkpoint(
+                _cpu_tree(self.substitute.state_dict()),
+                self.policy_version,
+                extra={"policy_std": self._policy_std_payload()},
+            )
         # ファインチューン周の区切りで別名保存
         if prev_phase == "p7" and self.curriculum.finetune_cycle > prev_cycle:
             save_finetune_checkpoint(self.store, self.substitute, prev_cycle)
@@ -202,18 +280,28 @@ class LearnerWorker:
             if isinstance(v, (int, float, str, bool)) or v is None
         }
         phase_name = str(flat.pop("phase", active))
-        self.metrics.log(phase_name, self.updates, **flat)
+        self.metrics.log(phase_name, self.updates, event="updated", **flat)
+        loss = next(
+            (flat[key] for key in ("bc_loss", "pred_loss", "danger_loss", "policy_loss") if key in flat),
+            None,
+        )
+        print(
+            f"learner event=updated step={self.updates} phase={phase_name} active={active} loss={loss}",
+            flush=True,
+        )
         return {k: float(v) for k, v in flat.items() if isinstance(v, (int, float)) and not isinstance(v, bool)}
 
     def run(self, max_updates: int | None = None) -> None:
         limit = self.config.max_updates if max_updates is None else max_updates
         while True:
-            stats = self.train_once()
+            try:
+                stats = self.train_once()
+            except Exception as exc:
+                self._note("error", error=f"{type(exc).__name__}: {exc}")
+                raise
             if self.curriculum.phase == "done":
                 break
             if limit is not None and self.updates >= limit:
                 break
             if stats.get("skipped"):
                 time.sleep(self.config.sleep_s)
-            else:
-                time.sleep(0.05)

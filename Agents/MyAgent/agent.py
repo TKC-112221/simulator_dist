@@ -1967,20 +1967,59 @@ class MultiHeadCommAttention(nn.Module):
         self.value = nn.Linear(comm_dim, model_dim)
         self.out = _zero_linear(model_dim, out_dim)
 
-    def forward(self, query: torch.Tensor, comms: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        query: torch.Tensor,
+        comms: torch.Tensor,
+        comm_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        single = query.dim() == 1
+        if single:
+            query = query.unsqueeze(0)
+        batch = query.shape[0]
         if comms.dim() == 1:
             comms = comms.unsqueeze(0)
-        if comms.dim() != 2 or comms.shape[0] == 0:
-            return query.new_zeros(self.out_dim)
-        if query.dim() > 1:
-            query = query.reshape(-1)
-        q = self.query(query).view(self.heads, 1, self.head_dim)
-        k = self.key(comms).view(comms.shape[0], self.heads, self.head_dim).transpose(0, 1)
-        v = self.value(comms).view(comms.shape[0], self.heads, self.head_dim).transpose(0, 1)
+        empty = (
+            comms.numel() == 0
+            or (comms.dim() == 2 and comms.shape[0] == 0)
+            or (comms.dim() == 3 and comms.shape[1] == 0)
+        )
+        if empty:
+            out = query.new_zeros(batch, self.out_dim)
+            return out.reshape(-1) if single else out
+        if comms.dim() == 2:
+            count = comms.shape[0]
+            q = self.query(query).view(batch, self.heads, 1, self.head_dim)
+            k = self.key(comms).view(1, count, self.heads, self.head_dim).permute(0, 2, 1, 3)
+            v = self.value(comms).view(1, count, self.heads, self.head_dim).permute(0, 2, 1, 3)
+            k = k.expand(batch, -1, -1, -1)
+            v = v.expand(batch, -1, -1, -1)
+            if comm_mask is not None and comm_mask.dim() == 1:
+                comm_mask = comm_mask.unsqueeze(0).expand(batch, -1)
+        else:
+            if comms.shape[0] == 1 and batch > 1:
+                comms = comms.expand(batch, -1, -1)
+            count = comms.shape[1]
+            q = self.query(query).view(batch, self.heads, 1, self.head_dim)
+            k = self.key(comms).view(batch, count, self.heads, self.head_dim).permute(0, 2, 1, 3)
+            v = self.value(comms).view(batch, count, self.heads, self.head_dim).permute(0, 2, 1, 3)
         scores = torch.matmul(q, k.transpose(-1, -2)) / math.sqrt(self.head_dim)
+        valid_rows = None
+        if comm_mask is not None:
+            valid = comm_mask.bool()
+            if valid.dim() == 1:
+                valid = valid.unsqueeze(0).expand(batch, -1)
+            scores = scores.masked_fill(~valid[:, None, None, :], -1e9)
+            valid_rows = valid.any(dim=-1)
+            if bool((~valid_rows).any()):
+                scores = scores.clone()
+                scores[~valid_rows, :, :, 0] = 0
         weights = torch.softmax(scores, dim=-1)
-        context = torch.matmul(weights, v).reshape(-1)
-        return self.out(context)
+        context = torch.matmul(weights, v).reshape(batch, -1)
+        out = self.out(context)
+        if valid_rows is not None:
+            out = out * valid_rows.to(out.dtype).unsqueeze(-1)
+        return out.reshape(-1) if single else out
 
 
 # 後方互換エイリアス
@@ -2010,6 +2049,7 @@ class MacroNet(nn.Module):
         comms: torch.Tensor,
         entities: torch.Tensor | None = None,
         entity_mask: torch.Tensor | None = None,
+        comm_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         features, squeeze = _as_batch(features)
         batch = features.shape[0]
@@ -2023,11 +2063,10 @@ class MacroNet(nn.Module):
             _, pooled = self.entity_encoder(entities, entity_mask)
         # attention の query_dim は feature_dim + ENTITY_MODEL_DIM。
         # pooled を結合しないと 1452 vs 1516 の matmul エラーになる。
-        contexts = []
-        for index in range(batch):
-            query = torch.cat((features[index], pooled[index]), dim=-1)
-            contexts.append(self.attention(query, comms if comms.dim() == 2 else comms))
-        context = torch.stack(contexts, dim=0)
+        query = torch.cat((features, pooled), dim=-1)
+        context = self.attention(query, comms, comm_mask=comm_mask)
+        if context.dim() == 1:
+            context = context.unsqueeze(0)
         merged = torch.cat((features, pooled, context), dim=-1)
         out = self.policy(merged)
         return out.reshape(-1) if squeeze else out
@@ -2051,15 +2090,30 @@ class EntityResidualNet(nn.Module):
         self.entity_encoder = EntityTransformer(local_dim + model_dim, model_dim=model_dim)
         self.head = nn.Linear(model_dim, 7)
 
-    def forward(self, history: torch.Tensor, local: torch.Tensor) -> torch.Tensor:
+    def forward(
+        self,
+        history: torch.Tensor,
+        local: torch.Tensor,
+        entity_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         if local.dim() == 1:
             local = local.unsqueeze(0)
-        shared = self.trunk(history.reshape(-1)).reshape(-1)
-        conditioned = self.history_to_model(shared)
-        conditioned = conditioned.unsqueeze(0).expand(local.shape[0], -1)
+        if local.dim() == 2:
+            shared = self.trunk(history.reshape(-1)).reshape(-1)
+            conditioned = self.history_to_model(shared)
+            conditioned = conditioned.unsqueeze(0).expand(local.shape[0], -1)
+            tokens = torch.cat((local, conditioned), dim=-1)
+            mask = torch.ones(local.shape[0], dtype=torch.bool, device=local.device)
+            encoded, _ = self.entity_encoder(tokens, mask)
+            return torch.tanh(self.head(encoded))
+        if history.dim() == 1:
+            history = history.unsqueeze(0).expand(local.shape[0], -1)
+        shared = self.trunk(history)
+        conditioned = self.history_to_model(shared).unsqueeze(1).expand(-1, local.shape[1], -1)
         tokens = torch.cat((local, conditioned), dim=-1)
-        mask = torch.ones(local.shape[0], dtype=torch.bool, device=local.device)
-        encoded, _ = self.entity_encoder(tokens, mask)
+        if entity_mask is None:
+            entity_mask = torch.ones(local.shape[:2], dtype=torch.bool, device=local.device)
+        encoded, _ = self.entity_encoder(tokens, entity_mask)
         return torch.tanh(self.head(encoded))
 
 
@@ -2124,13 +2178,23 @@ class MicroNet(nn.Module):
         self,
         features: torch.Tensor,
         history_seq: torch.Tensor | None = None,
+        lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if history_seq is None or history_seq.numel() == 0:
             return self.flat_only(features)
         features, squeeze = _as_batch(features)
         if history_seq.dim() == 2:
             history_seq = history_seq.unsqueeze(0).expand(features.shape[0], -1, -1)
-        _, hidden = self.temporal(history_seq)
+        if lengths is None:
+            _, hidden = self.temporal(history_seq)
+        else:
+            packed = nn.utils.rnn.pack_padded_sequence(
+                history_seq,
+                lengths.detach().cpu().long(),
+                batch_first=True,
+                enforce_sorted=False,
+            )
+            _, hidden = self.temporal(packed)
         temporal = hidden[-1]
         body = self.fuse(torch.cat((self.feature_proj(features), temporal), dim=-1))
         out = torch.tanh(self.head(body))
@@ -2931,6 +2995,39 @@ class LearnedDangerIndexModel(_LearnedComponent, DangerIndexModel):
             )
         return decode_danger(raw, aggressiveness_scalar)
 
+    def evaluate_batch(
+        self,
+        observation,
+        prediction,
+        threat,
+        scalars: np.ndarray | None = None,
+    ) -> tuple[DangerOutput, ...]:
+        """agressiveness のグリッドはトークンを共有し、1 回の順伝播で出す。"""
+        chosen = self.aggressiveness_grid if scalars is None else np.asarray(scalars, dtype=np.float64).reshape(-1)
+        if chosen.size == 0:
+            return ()
+        tokens, mask = build_entity_tokens(observation)
+        scalar_rows = np.stack([
+            danger_scalars(prediction, threat, float(value)) for value in chosen
+        ])
+        flat_rows = np.stack([
+            danger_features(_history_of(observation), prediction, threat, float(value))
+            for value in chosen
+        ])
+        with torch.no_grad():
+            raw = _numpy(
+                self.net(
+                    features=_tensor(flat_rows),
+                    tokens=_tensor(tokens) if tokens.size else None,
+                    mask=torch.as_tensor(mask) if mask.size else None,
+                    scalars=_tensor(scalar_rows),
+                )
+            )
+        values = np.asarray(raw, dtype=np.float64).reshape(int(chosen.size), -1)
+        return tuple(
+            decode_danger(values[index], float(chosen[index])) for index in range(int(chosen.size))
+        )
+
 
 class LearnedMacroAgent(_LearnedComponent, MacroAgent):
     """戦術 command と通信をネットが直接出す。"""
@@ -3050,6 +3147,7 @@ class LearnedSubstitute:
         self.macro = LearnedMacroAgent(self.config)
         self.micro = LearnedMicroAgent(self.config)
         self.critic = LearnedCentralizedCritic(self.config)
+        self.policy_std = {}
 
     @property
     def components(self):
@@ -3078,11 +3176,20 @@ class LearnedSubstitute:
         torch.save(self.state_dict(), path)
 
     def load(self, path: str) -> None:
-        self.load_state_dict(_torch_load(path))
+        blob = _torch_load(path)
+        if isinstance(blob, dict) and "state_dict" in blob and "predictor" not in blob:
+            self.policy_std = dict(blob.get("policy_std") or {})
+            blob = blob["state_dict"]
+        self.load_state_dict(blob)
 
     def eval(self):
         for component in self.components:
             component.eval()
+        return self
+
+    def to(self, device):
+        for component in self.components:
+            component.net.to(device)
         return self
 
 
@@ -3429,6 +3536,7 @@ class HierarchicalRuleAgent(SingleAssetAgent):
         if getattr(self, "isDummy", False) or not hasattr(self, "_pipeline"):
             return
         if not self._alive():
+            self._mark_training_dead()
             return
         observation = self._observe()
         self._history.append(observation)
@@ -3436,11 +3544,12 @@ class HierarchicalRuleAgent(SingleAssetAgent):
         comms = COMM_BUS.read(team, observation.ownship.entity_id)
         history = ObservationHistory(tuple(self._history))
         result = self._pipeline.step(history, comms)
+        result, train_events = self._explore_for_training(history, result)
         COMM_BUS.publish(team, result.macro.communication)
         self._pending = result
         self._launch_pending = bool(result.action.launch)
         self._trace(observation, result)
-        self._record_training_step(history, result)
+        self._record_training_step(history, result, train_events)
 
     def control(self):
         if getattr(self, "_pending", None) is None or not self._alive():
@@ -3500,21 +3609,76 @@ class HierarchicalRuleAgent(SingleAssetAgent):
                 substitute.load(path)
             except Exception:
                 pass
+        self._policy_std = getattr(substitute, "policy_std", None)
         substitute.eval()
         return build_learned_pipeline(config=self._rule_config, substitute=substitute)
 
-    def _record_training_step(self, history, result) -> None:
+    def _mark_training_dead(self) -> None:
+        if not getattr(self, "_record_training", False):
+            return
+        try:
+            from Agents.MyAgent.training.runtime_sink import try_mark_dead
+
+            try_mark_dead(str(self.parent.getFullName()))
+        except Exception:
+            return
+
+    def _explore_for_training(self, history, result):
+        if not getattr(self, "_record_training", False) or not getattr(self, "_use_learned", False):
+            return result, {}
+        try:
+            from Agents.MyAgent.training.explore import explore_step
+
+            return explore_step(self._pipeline, history, result, getattr(self, "_policy_std", None))
+        except Exception:
+            return result, {}
+
+    def _micro_step_reward(self, history, result) -> float:
+        import os
+
+        from Agents.MyAgent.training.rewards import MicroRewardInputs, micro_reward
+
+        phase = os.environ.get("MYAGENT_PHASE", "")
+        phase_number = 4
+        for number, prefix in ((1, "p1"), (2, "p2"), (3, "p3"), (4, "p4")):
+            if phase.startswith(prefix):
+                phase_number = number
+                break
+        observation = history.latest
+        command = result.macro.command
+        offset = command.target_pose[:3] - observation.ownship.position
+        distance = float(np.linalg.norm(offset))
+        forward = observation.ownship.forward / max(float(np.linalg.norm(observation.ownship.forward)), 1e-6)
+        heading = float(np.arccos(np.clip(np.dot(forward, offset / max(distance, 1e-6)), -1.0, 1.0)))
+        speed_err = float(np.linalg.norm(command.target_pose[3:6]) - observation.ownship.speed)
+        terms = micro_reward(
+            phase_number,
+            MicroRewardInputs(
+                distance_m=distance,
+                heading_error_rad=heading,
+                speed_error_mps=speed_err,
+                specific_energy=specific_energy(
+                    observation.ownship.position,
+                    observation.ownship.velocity,
+                    observation.ownship.altitude,
+                ),
+                aggressiveness=float(command.aggressiveness_scalar),
+            ),
+        )
+        return float(terms["total"])
+
+    def _record_training_step(self, history, result, train_events=None) -> None:
         if not getattr(self, "_record_training", False):
             return
         try:
             from Agents.MyAgent.training.bc import attach_bc_features
             from Agents.MyAgent.training.runtime_sink import try_record_step
 
-            features = None
-            # ルール収集時だけ BC 特徴を付け、学習方策収集では軽量に結果だけ残す
-            if not getattr(self, "_use_learned", False):
-                features = attach_bc_features(history, result)
-            try_record_step(result, features=features)
+            features = attach_bc_features(history, result, result.ally_comms)
+            events = dict(train_events or {})
+            events.setdefault("reward", self._micro_step_reward(history, result))
+            events.setdefault("team_reward", 0.0)
+            try_record_step(result, features=features, events=events)
         except Exception:
             return
 

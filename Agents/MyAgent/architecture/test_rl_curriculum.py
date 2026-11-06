@@ -279,14 +279,37 @@ class LearnerPhaseTest(unittest.TestCase):
 
 
 class PredictorUpdateTest(unittest.TestCase):
-    def test_predictor_mse(self):
+    def test_predictor_uses_next_observation(self):
+        from Agents.MyAgent.training.phase_updates import update_micro_ppo
+
         trainer = BehaviorCloningTrainer()
         buffer = TrajectoryBuffer(4)
         frames = [calm_frame(time=float(t)) for t in range(2)]
         collect_bc_episode_with_features(trainer, frames, buffer, "pred")
         steps = buffer.all_steps()
+        self.assertIn("next_state", steps[0].teacher)
         stats = update_predictor(trainer.substitute, steps)
-        self.assertIn("pred_loss", stats)
+        self.assertGreater(stats["samples"], 0.0)
+        self.assertNotIn("fallback_mse", update_micro_ppo(trainer.substitute, steps))
+        self.assertEqual(update_micro_ppo(trainer.substitute, steps)["samples"], 0.0)
+
+    def test_kinematic_step_moves_and_terminal_score(self):
+        from Agents.MyAgent.agent import MicroAction
+        from Agents.MyAgent.training.envs.kinematic_step import step_kinematics
+        from Agents.MyAgent.training.outcomes import stamp_terminal
+
+        frame = calm_frame()
+        action = MicroAction(0.0, 0.0, 0.0, 0.0, False, "", np.array([0.0, 1.0, 0.0]), 300.0)
+        nxt, info = step_kinematics(frame, action)
+        self.assertGreater(nxt["ownship"]["position"][1], frame["ownship"]["position"][1])
+        self.assertFalse(info["died"])
+        episode = EpisodeRecord(
+            "e", "p5_macro", "v", "selfplay",
+            steps=[_step(team="Red")],
+            meta={"winner": "Red", "scores": {"Red": 0.8, "Blue": 0.2}},
+        )
+        stamp_terminal(episode)
+        self.assertAlmostEqual(episode.steps[0].events["team_reward"], 0.8)
 
 
 if __name__ == "__main__":

@@ -2,21 +2,24 @@
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 import torch
 
 from Agents.MyAgent.agent import (
-    DangerOutput,
     MICRO_OUTPUT_DIM,
     ObservationHistory,
     build_learned_pipeline,
     decode_micro,
     micro_features,
     parse_step,
-    specific_energy,
 )
+from Agents.MyAgent.training.bc import attach_bc_features
+from Agents.MyAgent.training.envs.kinematic_step import step_kinematics
 from Agents.MyAgent.training.envs.missile_evasion import evasion_command
 from Agents.MyAgent.training.envs.scripted_micro import build_scripted_command
+from Agents.MyAgent.training.outcomes import attach_future
 from Agents.MyAgent.training.recording import TrajectoryBuffer, serialize_pipeline_step
 from Agents.MyAgent.training.rewards import MicroRewardInputs, micro_reward
 from Agents.MyAgent.training.rl_policy import StochasticMicroPolicy, as_tensor
@@ -44,59 +47,55 @@ def collect_micro_rl_episode(
     policy_version: str = "learner",
     source: str = "selfplay",
 ):
-    """スクリプト command + 確率的ミクロで 1 エピソードを記録する。"""
+    """スクリプト command と確率的ミクロで、1 秒積分した軌道を記録する。"""
     policy = policy or StochasticMicroPolicy(substitute.micro.net, MICRO_OUTPUT_DIM)
     learner = build_learned_pipeline(substitute=substitute)
     learner.reset()
     episode = buffer.start_episode(episode_id, phase=phase, source=source, policy_version=policy_version)
+    if not frames:
+        return episode
+    live = copy.deepcopy(frames[0])
     history_steps = []
-    for index, frame in enumerate(frames):
-        history_steps.append(parse_step(frame))
+    horizon = max(len(frames), 1)
+    for index in range(horizon):
+        history_steps.append(parse_step(live))
         history = ObservationHistory(tuple(history_steps[-8:]))
         observation = history.latest
-        if phase == "p3_micro" and (observation.enemy_missiles or index % 2 == 0):
-            # 半分は回避コマンド
-            if observation.enemy_missiles:
-                command = evasion_command(observation)
-            else:
-                command = build_scripted_command(observation, phase=phase, step=index)
+        if phase == "p3_micro" and observation.enemy_missiles and index % 2 == 0:
+            command = evasion_command(observation)
         else:
             command = build_scripted_command(observation, phase=phase, step=index)
 
-        prediction = substitute.predictor.predict(history)
-        danger = DangerOutput(0.0, command.aggressiveness_scalar)
-        features = micro_features(observation, prediction, danger, command)
-        # 確率的方策は平均ネットを呼ぶ。時系列は MicroNet 側で任意。
-        with torch.enable_grad():
-            sample = policy.act(as_tensor(features))
+        step = learner.step(history)
+        features = attach_bc_features(history, step)
+        micro_feat = micro_features(observation, step.prediction, step.danger, command)
+        features["micro"] = micro_feat
+        with torch.no_grad():
+            sample = policy.act(as_tensor(micro_feat))
         action_raw = sample.action.detach().cpu().numpy()
         log_prob = float(sample.log_prob.detach().cpu().numpy().reshape(-1)[0])
-        if hasattr(substitute, "micro") and hasattr(substitute.micro, "set_history"):
-            substitute.micro.set_history(history)
         action = decode_micro(action_raw, command.weapon_permit)
-
+        live, outcome = step_kinematics(live, action, dt=float(observation.dt or 1.0))
         offset = command.target_pose[:3] - observation.ownship.position
         distance = float(np.linalg.norm(offset))
         forward = observation.ownship.forward / max(float(np.linalg.norm(observation.ownship.forward)), 1e-6)
         heading = float(np.arccos(np.clip(np.dot(forward, offset / max(distance, 1e-6)), -1.0, 1.0)))
         speed_err = float(np.linalg.norm(command.target_pose[3:6]) - observation.ownship.speed)
+        done = index == horizon - 1 or outcome["died"]
         reward = micro_reward(
             _phase_number(phase),
             MicroRewardInputs(
                 distance_m=distance,
                 heading_error_rad=heading,
                 speed_error_mps=speed_err,
-                specific_energy=specific_energy(
-                    observation.ownship.position,
-                    observation.ownship.velocity,
-                    observation.ownship.altitude,
-                ),
+                specific_energy=float(outcome["specific_energy"]),
                 aggressiveness=float(command.aggressiveness_scalar),
+                killed=bool(outcome["killed"]),
+                died=bool(outcome["died"]),
+                neutralized=int(outcome["neutralized"]),
+                elapsed_steps=index + 1,
             ),
         )
-        # パイプラインステップを一度通して記録形を揃える
-        step = learner.step(history)
-        # command / action は上書き記録
         record = serialize_pipeline_step(
             step,
             events={
@@ -104,9 +103,12 @@ def collect_micro_rl_episode(
                 "reward_terms": reward,
                 "log_prob": log_prob,
                 "action_raw": action_raw.tolist(),
-                "done": index == len(frames) - 1,
+                "team_reward": 0.0,
+                "done": done,
+                "died": bool(outcome["died"]),
+                "killed": bool(outcome["killed"]),
             },
-            features={"micro": features},
+            features=features,
         )
         record.aggressiveness = float(command.aggressiveness_scalar)
         record.command_pose = command.target_pose.tolist()
@@ -116,7 +118,13 @@ def collect_micro_rl_episode(
         record.action_direction = action.desired_direction.tolist()
         record.action_speed = float(action.desired_speed)
         record.launch = bool(action.launch)
+        nxt = parse_step(live)
+        attach_future(record, observation, nxt, add_death_reward=False)
+        if outcome["died"]:
+            record.events["danger_label"] = 1.0
         episode.append(record)
+        if done:
+            break
     return episode
 
 
