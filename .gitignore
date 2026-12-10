@@ -7,7 +7,6 @@
 **/.ipynb_checkpoints
 dist
 docs
-common
 simulator
 dockerfiles
 tutorial
