@@ -11,11 +11,4 @@ common
 simulator
 dockerfiles
 tutorial
-Agents/MyAgent/training_runs/*/checkpoints/*
-Agents/MyAgent/training_runs/*/rule/*
-Agents/MyAgent/training_runs/rl/checkpoints/*
-Agents/MyAgent/training_runs/rl/rule/*
-Agents/MyAgent/training_runs/rl/selfplay/*
-Agents/MyAgent/training_runs/smoke/checkpoints/*
-Agents/MyAgent/training_runs/smoke/rule/*
-Agents/MyAgent/training_runs/smoke/selfplay/*
+Agents/MyAgent/training_runs/*
