@@ -49,7 +49,10 @@
         "minimumRecoveryDstV":250,
         "nominalThrottle":1.0,
         "cmdDeltaAzLimit":45.0,
-        "traceDecisions": true
+        "traceDecisions": true,
+        "useLearnedPipeline": true,
+        "learnedCheckpoint": "Agents/MyAgent/training_runs/improve24h/checkpoints/current.pt",
+        "learnedModules": "none"
     },
     "Random":{
         "interval":{

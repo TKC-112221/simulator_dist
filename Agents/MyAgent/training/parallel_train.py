@@ -3,9 +3,9 @@
 例:
   python -m Agents.MyAgent.training.parallel_train --store runs/parallel --mode offline
   python -m Agents.MyAgent.training.parallel_train --store runs/rl --mode fight \\
-      --finetune-cycles 3 --finetune-steps-per-phase 50
+      --finetune-cycles 3
 
-収集プロセスは 1 本につきスレッド 1。本数の既定は、学習ありなら全コアから 1 を引いた数。
+ステージは、損失や収益の改善が止まったら次へ進む。回数で区切るときは --advance count。
 """
 
 from __future__ import annotations
@@ -35,6 +35,7 @@ from Agents.MyAgent.training.collector import CollectorConfig, EpisodeCollector
 from Agents.MyAgent.training.curriculum import load_curriculum, resolve_finetune_cycles
 from Agents.MyAgent.training.envs.missile_evasion import build_evasion_frames
 from Agents.MyAgent.training.envs.scripted_micro import mutate_frames_for_phase
+from Agents.MyAgent.training.tactical_init import TacticalPool, build_offline_episode, uses_tactical_init
 import torch
 
 from Agents.MyAgent.training.learner_worker import LearnerConfig, LearnerWorker
@@ -96,10 +97,25 @@ def collector_main(
     source: str,
     offline_rounds: int,
     phase_hint: str = "collect",
+    roster_offset: int = 0,
+    rule_league: bool = False,
 ) -> None:
     _limit_torch_threads(1)
-    config = CollectorConfig(store_root=store_root, mode=mode, source=source, phase=phase_hint)
+    league_source = "rule" if rule_league else source
+    config = CollectorConfig(
+        store_root=store_root,
+        mode=mode,
+        source=league_source,
+        phase=phase_hint,
+        rule_league=rule_league,
+    )
     collector = EpisodeCollector(config)
+    collector._roster_cursor = int(roster_offset)
+    if not rule_league:
+        try:
+            collector.collect_doctrine_library()
+        except Exception as exc:
+            print(f"collector doctrine library failed: {type(exc).__name__}: {exc}", flush=True)
     if mode == "offline":
         base = _offline_frames(12)
         for round_index in range(max(offline_rounds, 1)):
@@ -109,19 +125,29 @@ def collector_main(
                 phase = curriculum.active_subphase()
                 collector.config.phase = phase
                 # P7 中は policy_version に ft を含めるため source を selfplay 寄りに
-                if curriculum.phase == "p7":
+                if curriculum.phase == "p7" and not rule_league:
                     collector.config.source = "selfplay" if source != "rule" else source
             frames = base
-            if phase == "p3_micro" and round_index % 2 == 0:
+            if uses_tactical_init(phase):
+                pool = TacticalPool.ensure(os.path.join(store_root, "tactical_pool.json"))
+                frames = []
+                for index in range(4):
+                    scenario = pool.sample()
+                    episode = build_offline_episode(scenario, length=3)
+                    frames.append(episode or base[index % len(base)])
+            elif phase == "p3_micro" and round_index % 2 == 0:
                 frames = [build_evasion_frames(length=4, seed=round_index) for _ in range(4)]
             elif phase in ("p2_micro", "p4_micro"):
                 frames = [mutate_frames_for_phase(ep, phase, rng=None) for ep in base]
             collector.collect_offline(frames)
         return
-    collector.config.source = source
+    collector.config.source = "rule" if rule_league else source
     while True:
         curriculum = load_curriculum(store_root)
         if curriculum is not None:
+            if curriculum.phase == "done":
+                time.sleep(2.0)
+                continue
             collector.config.phase = curriculum.active_subphase()
         written = collector.collect_fight_once()
         if written is None:
@@ -130,14 +156,26 @@ def collector_main(
 
 def learner_main(
     store_root: str,
-    updates: int,
+    updates: int | None,
     rule_fraction: float,
     finetune_cycles: int,
     finetune_steps_per_phase: int,
     start_phase: str,
     batch_episodes: int,
+    advance_mode: str = "progress",
+    progress_patience: int = 5,
+    progress_min_updates: int = 10,
+    progress_tol: float = 0.02,
+    progress_max_updates: int = 0,
 ) -> None:
+    import signal
+
     _limit_torch_threads(int(os.environ.get("MYAGENT_LEARNER_THREADS", "2")))
+
+    def _stop(signum, _frame):
+        raise SystemExit(128 + int(signum))
+
+    signal.signal(signal.SIGTERM, _stop)
     worker = LearnerWorker(
         LearnerConfig(
             store_root=store_root,
@@ -150,6 +188,11 @@ def learner_main(
             finetune_steps_per_phase=finetune_steps_per_phase,
             start_phase=start_phase,
             require_bc_checkpoint=False if start_phase == "bc" else True,
+            advance_mode=advance_mode,
+            progress_patience=progress_patience,
+            progress_min_updates=progress_min_updates,
+            progress_relative_tol=progress_tol,
+            progress_max_updates=progress_max_updates,
         )
     )
     worker.run(max_updates=updates)
@@ -160,7 +203,18 @@ def parse_args():
     parser.add_argument("--store", default="Agents/MyAgent/training_runs/parallel")
     parser.add_argument("--mode", choices=("offline", "fight"), default="offline")
     parser.add_argument("--source", choices=("rule", "selfplay"), default="rule")
-    parser.add_argument("--learner-updates", type=int, default=20)
+    parser.add_argument("--learner-updates", type=int, default=None,
+                        help="全体の更新上限。未指定ならカリキュラムが終わるまで続ける")
+    parser.add_argument("--advance", choices=("progress", "count"), default="progress",
+                        help="progress は損失や収益が頭打ちなら次ステージ。count はステージごとの更新回数")
+    parser.add_argument("--progress-patience", type=int, default=5,
+                        help="この窓のあいだ改善が止まれば、そのステージは十分とみなす")
+    parser.add_argument("--progress-min-updates", type=int, default=10,
+                        help="各ステージで、少なくともこの回数は更新してから進む")
+    parser.add_argument("--progress-tol", type=float, default=0.02,
+                        help="直近の窓が前の窓よりこの割合以上良くなければ十分")
+    parser.add_argument("--progress-max-updates", type=int, default=0,
+                        help="1ステージの安全上限。0 なら従来の回数の4倍（最低40）")
     parser.add_argument("--offline-rounds", type=int, default=5)
     parser.add_argument("--rule-fraction", type=float, default=0.2)
     parser.add_argument("--collector-only", action="store_true")
@@ -174,6 +228,8 @@ def parse_args():
                         help="収集プロセス数。未指定時は、学習も動かすなら全コア-1、収集のみなら全コア")
     parser.add_argument("--batch-episodes", type=int, default=32,
                         help="学習 1 回が読むエピソード数")
+    parser.add_argument("--rule-league", type=int, default=None,
+                        help="ドクトリン同士の収集プロセス数。fight の既定は 1。0 で止める")
     return parser.parse_args()
 
 
@@ -195,28 +251,55 @@ def main():
             procs.append(
                 ctx.Process(
                     target=collector_main,
-                    args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase),
+                    args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase, index),
                     name=f"collector-{index}",
                 )
             )
         for proc in procs:
             proc.start()
         os.environ.pop("MYAGENT_PIN_THREADS", None)
+    rule_league = args.rule_league
+    if rule_league is None:
+        rule_league = 1 if args.mode == "fight" and not args.learner_only else 0
+    if rule_league > 0 and not args.learner_only:
+        os.environ["MYAGENT_PIN_THREADS"] = "1"
+        for index in range(rule_league):
+            procs.append(
+                ctx.Process(
+                    target=collector_main,
+                    args=(args.store, "fight", "rule", args.offline_rounds, args.start_phase, 1000 + index, True),
+                    name=f"rule-league-{index}",
+                )
+            )
+        for proc in procs[len(procs) - rule_league:]:
+            if not proc.is_alive():
+                proc.start()
+        os.environ.pop("MYAGENT_PIN_THREADS", None)
     if not args.collector_only:
         os.environ["MYAGENT_LEARNER_THREADS"] = "2"
-        learner = ctx.Process(
-            target=learner_main,
-            args=(
-                args.store,
-                args.learner_updates,
-                args.rule_fraction,
-                finetune_cycles,
-                args.finetune_steps_per_phase,
-                args.start_phase,
-                args.batch_episodes,
-            ),
-            name="learner",
+        learner_args = (
+            args.store,
+            args.learner_updates,
+            args.rule_fraction,
+            finetune_cycles,
+            args.finetune_steps_per_phase,
+            args.start_phase,
+            args.batch_episodes,
+            args.advance,
+            args.progress_patience,
+            args.progress_min_updates,
+            args.progress_tol,
+            args.progress_max_updates,
         )
+        if args.learner_only:
+            # 単独学習は親プロセスで回す。spawn 子が孤児化して
+            # curriculum / checkpoint を奪い合うのを防ぐ。
+            try:
+                learner_main(*learner_args)
+            finally:
+                os.environ.pop("MYAGENT_LEARNER_THREADS", None)
+            return
+        learner = ctx.Process(target=learner_main, args=learner_args, name="learner")
         learner.start()
         procs.append(learner)
         os.environ.pop("MYAGENT_LEARNER_THREADS", None)

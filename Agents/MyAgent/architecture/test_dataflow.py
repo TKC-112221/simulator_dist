@@ -304,20 +304,26 @@ class DataflowContractTest(unittest.TestCase):
         self.assertTrue(np.allclose(second.feedback_in.weapon_state, first.feedback_out.weapon_state))
         self.assertAlmostEqual(second.feedback_in.energy_state, first.feedback_out.energy_state)
 
-    def test_ally_communication_is_visible_to_the_next_aircraft(self):
+    def test_ally_communication_is_shared_on_the_next_step(self):
         bus = TeamCommBus()
         leader = build_rule_based_pipeline()
         wingman = build_rule_based_pipeline()
+        bus.begin_step(0.0)
         lead_step = leader.step(history_from([inbound_missile_frame(own_id="lead")]))
         bus.publish("Blue", lead_step.macro.communication)
-        wing_step = wingman.step(
+        same_step = wingman.step(
             history_from([calm_frame(own_id="wing")]),
+            bus.read("Blue", "wing"),
+        )
+        self.assertEqual(same_step.ally_comms, ())
+        bus.begin_step(1.0)
+        wing_step = wingman.step(
+            history_from([calm_frame(time=1.0, own_id="wing")]),
             bus.read("Blue", "wing"),
         )
         self.assertEqual(len(wing_step.ally_comms), 1)
         self.assertEqual(wing_step.ally_comms[0].source_id, "lead")
         self.assertEqual(float(wing_step.ally_comms[0].values[COMM_COVER]), 1.0)
-        self.assertEqual(bus.read("Blue", "lead"), ())
 
     def test_unknown_range_missile_is_placed_along_the_bearing(self):
         observation = parse_step({
@@ -393,6 +399,94 @@ class DataflowContractTest(unittest.TestCase):
         own = RuleBasedStatePredictor(RuleBasedConfig()).predict(history_from(frames)).of_kind("ownship")[0]
         # 現在 y=600, v=320, a=10 なら 1 秒後は 925 付近。時刻差分 0 を 1ms と誤ると数千 m 飛ぶ。
         self.assertLess(abs(float(own.position[1]) - 925.0), 50.0)
+
+    def test_ammo_survives_after_the_launch_leaves_the_window(self):
+        counter = RuleBasedEnemyWeaponCounter(RuleBasedConfig())
+        enemies = [{"id": "e1", "position": [0.0, 0.0, -10000.0], "velocity": [0.0, 0.0, 0.0]}]
+        frames = []
+        previous = None
+        for time in range(12):
+            frame = {"time": float(time), "ownship": ownship(), "enemies": enemies}
+            if time == 1:
+                frame["enemy_missiles"] = [{
+                    "id": "m-a",
+                    "range_known": True,
+                    "position": [0.0, 100.0, -10000.0],
+                    "velocity": [100.0, 0.0, 0.0],
+                    "observer_position": [0.0, -40000.0, -10000.0],
+                    "direction": [0.0, 1.0, 0.0],
+                }]
+            frames.append(frame)
+            previous = counter.step(history_from(frames[-8:]), previous)
+        self.assertEqual(previous.team_remaining, 3)
+
+    def test_los_rate_lowers_threat_on_a_sliding_bearing(self):
+        hot = build_rule_based_pipeline().step(history_from([inbound_missile_frame()]))
+        sliding = inbound_missile_frame()
+        sliding["enemy_missiles"][0]["direction_rate"] = [0.0, 1.0, 0.0]
+        cold = build_rule_based_pipeline().step(history_from([sliding]))
+        self.assertGreater(hot.threat.threat_index, cold.threat.threat_index + 0.2)
+
+    def test_candidate_command_changes_the_one_second_prediction(self):
+        predictor = RuleBasedStatePredictor(RuleBasedConfig())
+        history = history_from([calm_frame()])
+        base = predictor.predict(history).of_kind("ownship")[0]
+        command = CommandVector(
+            np.array([500.0, 0.0, -10000.0, 400.0, 0.0, 0.0]),
+            np.zeros(TARGET_ENEMY_DIM),
+            0.0,
+            np.zeros(NUM_WEAPONS),
+        )
+        moved = predictor.predict(history, command=command).of_kind("ownship")[0]
+        self.assertGreater(float(moved.position[0]), float(base.position[0]) + 200.0)
+
+    def test_low_energy_feedback_reduces_aggressiveness(self):
+        from Agents.MyAgent.agent import FeedbackVector
+
+        pipeline = build_rule_based_pipeline()
+        first = pipeline.step(history_from([calm_frame()]))
+        self.assertGreater(first.macro.command.aggressiveness_scalar, 0.15)
+        weapon = np.zeros(WEAPON_STATE_DIM)
+        weapon[0] = 0.5
+        pipeline._feedback = FeedbackVector(0.0, weapon, 0.1)
+        second = pipeline.step(history_from([calm_frame(time=1.0)]))
+        self.assertLessEqual(second.macro.command.aggressiveness_scalar, 0.15)
+
+    def test_comm_bus_gives_every_aircraft_the_previous_step(self):
+        from Agents.MyAgent.agent import COMM_BUS, COMM_DIM
+
+        COMM_BUS.reset()
+        first = CommunicationVector("a", np.ones(COMM_DIM))
+        second = CommunicationVector("b", np.full(COMM_DIM, 0.25))
+        COMM_BUS.begin_step(0.0)
+        self.assertEqual(COMM_BUS.read("Blue", "b"), ())
+        COMM_BUS.publish("Blue", first)
+        COMM_BUS.begin_step(0.0)
+        self.assertEqual(COMM_BUS.read("Blue", "b"), ())
+        COMM_BUS.publish("Blue", second)
+        COMM_BUS.begin_step(1.0)
+        seen_by_first = COMM_BUS.read("Blue", "a")
+        seen_by_second = COMM_BUS.read("Blue", "b")
+        self.assertEqual([item.source_id for item in seen_by_first], ["b"])
+        self.assertEqual([item.source_id for item in seen_by_second], ["a"])
+        COMM_BUS.reset()
+
+    def test_missing_target_pose_holds_the_current_velocity(self):
+        observation = parse_step(calm_frame())
+        command = CommandVector(
+            np.array([80000.0, 0.0, -10000.0, 300.0, 0.0, 0.0]),
+            np.zeros(TARGET_ENEMY_DIM),
+            1.0,
+            np.zeros(NUM_WEAPONS),
+            has_target_pose=False,
+        )
+        action = RuleBasedMicroAgent(RuleBasedConfig()).act(
+            observation,
+            StatePrediction(1.0, (), 0.0, 0.0, 0.0),
+            DangerOutput(0.0, 1.0),
+            command,
+        )
+        self.assertGreater(abs(float(action.desired_direction[1])), abs(float(action.desired_direction[0])))
 
 
 if __name__ == "__main__":

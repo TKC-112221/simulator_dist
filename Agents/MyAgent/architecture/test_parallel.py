@@ -69,6 +69,28 @@ class SharedBufferTest(unittest.TestCase):
             self.assertIsNotNone(current)
             self.assertEqual(ver, "u1")
 
+    def test_each_training_run_keeps_its_own_weights(self):
+        import torch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SharedReplayStore(tmp)
+            store.begin_training_run("run-a")
+            store.publish_checkpoint({"w": 1}, "v1")
+            store.snapshot_run("final", {"w": 1}, "v1")
+            store.begin_training_run("run-b")
+            store.publish_checkpoint({"w": 2}, "v2")
+            runs = os.path.join(tmp, "checkpoints", "runs")
+            self.assertTrue(os.path.isfile(os.path.join(runs, "run-a", "latest.pt")))
+            self.assertTrue(os.path.isfile(os.path.join(runs, "run-a", "final.pt")))
+            self.assertTrue(os.path.isfile(os.path.join(runs, "run-b", "latest.pt")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "checkpoints", "v1.pt")))
+            older = torch.load(os.path.join(runs, "run-a", "final.pt"), map_location="cpu", weights_only=False)
+            newer = torch.load(os.path.join(runs, "run-b", "latest.pt"), map_location="cpu", weights_only=False)
+            self.assertEqual(older["state_dict"]["w"], 1)
+            self.assertEqual(newer["state_dict"]["w"], 2)
+            _current, version = store.latest_checkpoint()
+            self.assertEqual(version, "v2")
+
     def test_rejects_empty_policy_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = SharedReplayStore(tmp)
@@ -76,6 +98,43 @@ class SharedBufferTest(unittest.TestCase):
                 store.add_episode(
                     EpisodeRecord("e", "collect", "", "rule", steps=[_step()])
                 )
+
+
+class ResumeWeightsTest(unittest.TestCase):
+    def test_restart_loads_previous_weights_into_a_new_run(self):
+        import torch
+
+        from Agents.MyAgent.training.learner_worker import _cpu_tree
+
+        with tempfile.TemporaryDirectory() as tmp:
+            config = LearnerConfig(
+                store_root=tmp,
+                min_episodes_before_train=1,
+                batch_episodes=1,
+                max_updates=0,
+            )
+            first = LearnerWorker(config)
+            param = first.substitute.parameters()[0]
+            with torch.no_grad():
+                param.view(-1)[0] = 42.5
+            expected = float(param.detach().cpu().view(-1)[0])
+            first.store.publish_checkpoint(
+                _cpu_tree(first.substitute.state_dict()),
+                "kept-v1",
+                extra={"policy_std": first._policy_std_payload()},
+            )
+            first_run = first.store.training_run_dir
+
+            second = LearnerWorker(config)
+            loaded = float(second.substitute.parameters()[0].detach().cpu().view(-1)[0])
+            self.assertAlmostEqual(loaded, expected, places=4)
+            self.assertEqual(second.policy_version, "kept-v1")
+            self.assertNotEqual(second.store.training_run_dir, first_run)
+            self.assertTrue(os.path.isfile(os.path.join(first_run, "start.pt")))
+            second.run(max_updates=0)
+            self.assertTrue(os.path.isfile(os.path.join(second.store.training_run_dir, "final.pt")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "checkpoints", "kept-v1.pt")))
+            self.assertTrue(os.path.isfile(os.path.join(first_run, "start.pt")))
 
 
 class ParallelOfflineTest(unittest.TestCase):

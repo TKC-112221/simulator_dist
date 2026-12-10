@@ -9,7 +9,7 @@ import unittest
 import numpy as np
 import torch
 
-from Agents.MyAgent.agent import LearnedSubstitute, MICRO_OUTPUT_DIM
+from Agents.MyAgent.agent import FENCE_DIM, MACRO_OUTPUT_DIM, MICRO_OUTPUT_DIM, LearnedSubstitute, step_dim
 from Agents.MyAgent.architecture.test_dataflow import calm_frame
 from Agents.MyAgent.training.bc import BehaviorCloningTrainer, collect_bc_episode_with_features
 from Agents.MyAgent.training.curriculum import (
@@ -18,6 +18,7 @@ from Agents.MyAgent.training.curriculum import (
     CurriculumState,
     advance,
     apply_freeze,
+    consider_progress,
     load_curriculum,
     publish_curriculum,
     resolve_finetune_cycles,
@@ -25,12 +26,20 @@ from Agents.MyAgent.training.curriculum import (
 from Agents.MyAgent.training.envs.missile_evasion import build_evasion_frames
 from Agents.MyAgent.training.envs.scripted_micro import build_scripted_command, mutate_frames_for_phase
 from Agents.MyAgent.training.finetune import configure_finetune
-from Agents.MyAgent.training.hindsight import expand_with_hindsight
+from Agents.MyAgent.training.hindsight import (
+    augment_episode,
+    asymmetric_chunk_loss,
+    best_chunk_targets,
+    expand_with_hindsight,
+    prepare_phase6_batch,
+    transform_encoded_step,
+    transform_macro_action,
+)
 from Agents.MyAgent.training.learner_worker import LearnerConfig, LearnerWorker
-from Agents.MyAgent.training.phase_updates import update_predictor
+from Agents.MyAgent.training.phase_updates import update_macro_ppo, update_predictor
 from Agents.MyAgent.training.ppo import compute_gae, ppo_policy_loss
 from Agents.MyAgent.training.recording import EpisodeRecord, StepRecord, TrajectoryBuffer
-from Agents.MyAgent.training.rl_policy import StochasticMicroPolicy, as_tensor
+from Agents.MyAgent.training.rl_policy import DiagonalGaussianHead, StochasticMicroPolicy, as_tensor
 from Agents.MyAgent.training.shared_buffer import SharedReplayStore
 from Agents.MyAgent.training.vge import select_vge_action
 
@@ -103,6 +112,59 @@ class CurriculumTest(unittest.TestCase):
         configure_finetune(state, finetune_cycles=0)
         state = advance(state)
         self.assertEqual(state.phase, "done")
+
+    def test_progress_waits_until_the_stage_stops_improving(self):
+        state = CurriculumState(phase="bc")
+        reason = "warmup"
+        for loss in (1.0, 0.8, 0.6, 0.4, 0.3, 0.2):
+            ready, reason = consider_progress(
+                state,
+                loss,
+                higher=False,
+                patience=3,
+                min_updates=6,
+                relative_tol=0.02,
+                abs_tol=1e-4,
+                max_updates=100,
+            )
+            state = advance(state, ready=ready)
+        self.assertEqual(reason, "improving")
+        self.assertEqual(state.phase, "bc")
+
+        promoted = None
+        for _ in range(8):
+            ready, reason = consider_progress(
+                state,
+                0.2,
+                higher=False,
+                patience=3,
+                min_updates=6,
+                relative_tol=0.02,
+                abs_tol=1e-4,
+                max_updates=100,
+            )
+            state = advance(state, ready=ready)
+            if state.phase != "bc":
+                promoted = reason
+                break
+        self.assertEqual(promoted, "plateau")
+        self.assertEqual(state.phase, "p0_predictor")
+
+    def test_progress_cap_moves_on_even_while_improving(self):
+        state = CurriculumState(phase="p1_micro")
+        ready, reason = consider_progress(
+            state,
+            1.0,
+            higher=True,
+            patience=5,
+            min_updates=10,
+            relative_tol=0.02,
+            abs_tol=1e-3,
+            max_updates=1,
+        )
+        state = advance(state, ready=ready)
+        self.assertEqual(reason, "cap")
+        self.assertEqual(state.phase, "p2_micro")
 
     def test_resolve_env(self):
         os.environ["MYAGENT_FINETUNE_CYCLES"] = "4"
@@ -182,10 +244,132 @@ class EnvTest(unittest.TestCase):
 
 
 class HindsightVgeTest(unittest.TestCase):
-    def test_augment(self):
+    def test_augment_rotates_pose_heading_and_action(self):
         ep = EpisodeRecord("e", "p6", "v", "selfplay", steps=[_step(command_pose=[1, 0, 0, 0, 1, 0])])
         out = expand_with_hindsight([ep])
-        self.assertGreater(len(out), 1)
+        self.assertEqual(len(out), 4)
+        yaw = next(item for item in out if item.meta.get("hindsight") == "yaw90")
+        pose = yaw.steps[0].command_pose
+        self.assertAlmostEqual(pose[0], 0.0)
+        self.assertAlmostEqual(pose[1], 1.0)
+        self.assertAlmostEqual(pose[3], -1.0)
+
+        encoded = np.zeros(step_dim())
+        encoded[2] = 1.0
+        encoded[-FENCE_DIM - 3] = 1.0
+        rotated = transform_encoded_step(encoded, "yaw90")
+        self.assertAlmostEqual(rotated[1], 1.0)
+        self.assertAlmostEqual(rotated[2], 0.0)
+        self.assertAlmostEqual(rotated[-FENCE_DIM - 3], 0.0)
+        self.assertAlmostEqual(rotated[-FENCE_DIM - 2], 1.0)
+        mirrored = transform_encoded_step(encoded, "mirror")
+        self.assertAlmostEqual(mirrored[2], -1.0)
+        self.assertTrue(np.allclose(transform_encoded_step(mirrored, "mirror"), encoded))
+
+        action = np.zeros(MACRO_OUTPUT_DIM)
+        action[0] = 1.0
+        action[14] = 0.4
+        turned = transform_macro_action(action, "yaw90")
+        self.assertAlmostEqual(turned[0], 0.0)
+        self.assertAlmostEqual(turned[1], 1.0)
+        self.assertAlmostEqual(turned[14], 0.4)
+
+    def test_phase6_batch_splits_actor_by_source(self):
+        rule = EpisodeRecord("r", "p6", "v", "rule", steps=[_step()])
+        play = EpisodeRecord("s", "p6", "v", "selfplay", steps=[_step(command_pose=[1, 0, 0, 0, 1, 0])])
+        batch = prepare_phase6_batch([rule, play])
+        self.assertEqual(len(batch), 8)
+        for episode in batch:
+            flag = 0.0 if episode.source == "rule" else 1.0
+            for step in episode.steps:
+                self.assertEqual(step.events["train_actor"], flag)
+                self.assertEqual(step.events["trajectory_id"], episode.episode_id)
+
+    def test_rule_augmentation_updates_critic_only(self):
+        events = {
+            "action_raw": [0.0] * MACRO_OUTPUT_DIM,
+            "log_prob": -1.0,
+            "team_reward": 1.0,
+            "done": True,
+            "trajectory_id": "rule-1",
+            "train_actor": 0.0,
+        }
+        stats = update_macro_ppo(LearnedSubstitute(), [_step(events=events)], update_actor=True)
+        self.assertGreater(stats["samples"], 0.0)
+        self.assertEqual(stats["policy_loss"], 0.0)
+        self.assertEqual(stats["entropy"], 0.0)
+
+        events["train_actor"] = 1.0
+        events["hindsight_augmented"] = 1.0
+        events["trajectory_id"] = "play-1"
+        played = update_macro_ppo(LearnedSubstitute(), [_step(events=events)], update_actor=True)
+        self.assertNotEqual(played["entropy"], 0.0)
+
+    def test_doctrine_macro_does_not_train_the_actor(self):
+        from Agents.MyAgent.agent import macro_feature_dim
+
+        substitute = LearnedSubstitute()
+        width = macro_feature_dim(len(substitute.macro.config.aggressiveness_grid))
+        unlabeled = _step(
+            events={"viewpoint": "tactic", "imitate_macro": 1.0, "team_reward": 0.0},
+            teacher={"macro": [0.25] * MACRO_OUTPUT_DIM},
+            features={"macro": [0.0] * width, "macro_comms": []},
+        )
+        before = [param.detach().clone() for param in substitute.macro.parameters()]
+        stats = update_macro_ppo(substitute, [unlabeled], update_actor=True)
+        self.assertEqual(stats["samples"], 0.0)
+        self.assertEqual(stats["policy_loss"], 0.0)
+        self.assertTrue(all(torch.equal(left, right.detach()) for left, right in zip(before, substitute.macro.parameters())))
+
+        scored = _step(
+            events={
+                "viewpoint": "tactic",
+                "team_reward": 1.0,
+                "done": True,
+                "train_actor": 1.0,
+                "action_raw": [0.7] * MACRO_OUTPUT_DIM,
+                "log_prob": -1.0,
+            },
+            teacher={"macro": [0.7] * MACRO_OUTPUT_DIM},
+            features={"macro": [0.1] * width, "macro_comms": []},
+        )
+        macro_before = [param.detach().clone() for param in substitute.macro.parameters()]
+        critic_before = [param.detach().clone() for param in substitute.critic.parameters()]
+        scored_stats = update_macro_ppo(substitute, [scored], update_actor=True)
+        self.assertGreater(scored_stats["samples"], 0.0)
+        self.assertEqual(scored_stats["policy_loss"], 0.0)
+        self.assertEqual(scored_stats["entropy"], 0.0)
+        self.assertTrue(all(
+            torch.equal(left, right.detach())
+            for left, right in zip(macro_before, substitute.macro.parameters())
+        ))
+        self.assertTrue(any(
+            not torch.equal(left, right.detach())
+            for left, right in zip(critic_before, substitute.critic.parameters())
+        ))
+
+    def test_recorded_features_rotate_and_restore(self):
+        trainer = BehaviorCloningTrainer()
+        buffer = TrajectoryBuffer(2)
+        episode = collect_bc_episode_with_features(
+            trainer, [calm_frame(time=0.0), calm_frame(time=1.0)], buffer, "live"
+        )
+        rotated = augment_episode(episode, "yaw90")
+        for key in ("macro", "micro", "history", "danger", "history_seq"):
+            original = np.asarray(episode.steps[0].features[key], dtype=np.float64)
+            turned = np.asarray(rotated.steps[0].features[key], dtype=np.float64)
+            self.assertEqual(original.shape, turned.shape, key)
+            self.assertGreater(original.size, 0, key)
+            self.assertFalse(np.allclose(original, turned), key)
+        restored = augment_episode(augment_episode(episode, "yaw180"), "yaw180")
+        for key in ("macro", "micro", "history", "danger", "history_seq"):
+            self.assertTrue(
+                np.allclose(
+                    np.asarray(episode.steps[0].features[key], dtype=np.float64),
+                    np.asarray(restored.steps[0].features[key], dtype=np.float64),
+                ),
+                key,
+            )
 
     def test_vge_select(self):
         sub = LearnedSubstitute()
@@ -193,6 +377,59 @@ class HindsightVgeTest(unittest.TestCase):
         feat = np.zeros(sub.critic.net.in_dim)
         chosen = select_vge_action(mean, sub.critic.net, feat, use_vge_prob=1.0, n=4, rng=np.random.default_rng(0))
         self.assertEqual(chosen.shape, (24,))
+
+    def test_vge_follows_future_score_and_keeps_comms(self):
+        class PreferFirst(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.in_dim = 4
+
+            def forward(self, features):
+                return features[..., :1]
+
+        mean = np.zeros(24)
+        mean[14:] = 0.4
+
+        def feature_fn(candidate):
+            return np.array([float(candidate[0]), 0.0, 0.0, 0.0])
+
+        chosen = select_vge_action(
+            mean,
+            PreferFirst(),
+            np.zeros(4),
+            use_vge_prob=1.0,
+            n=6,
+            rng=np.random.default_rng(1),
+            feature_fn=feature_fn,
+        )
+        self.assertAlmostEqual(float(chosen[0]), 1.0)
+        self.assertTrue(np.allclose(chosen[14:], mean[14:]))
+
+    def test_asymmetric_chunk_ignores_targets_below_value(self):
+        rewards = np.array([0.0, 0.0, 1.0, 0.0])
+        targets = best_chunk_targets(rewards, np.zeros(4), gamma=1.0, windows=(1, 2, 3))
+        self.assertAlmostEqual(float(targets[0]), 1.0)
+        self.assertEqual(asymmetric_chunk_loss([2.0], [1.0]), 0.0)
+        self.assertGreater(asymmetric_chunk_loss([0.0], [1.0]), 0.0)
+
+    def test_best_chunk_defaults_stay_local(self):
+        rewards = np.zeros(100)
+        rewards[-1] = 1.0
+        values = np.zeros(100)
+        local = best_chunk_targets(rewards, values, gamma=1.0)
+        self.assertAlmostEqual(float(local[0]), 0.0)
+        self.assertAlmostEqual(float(local[-11]), 0.0)
+        self.assertAlmostEqual(float(local[-10]), 1.0)
+        with_remainder = best_chunk_targets(rewards, values, gamma=1.0, include_remainder=True)
+        self.assertAlmostEqual(float(with_remainder[0]), 1.0)
+
+    def test_macro_std_keeps_a_floor(self):
+        head = DiagonalGaussianHead(4, init_std=0.2)
+        head.log_std.data.fill_(-20.0)
+        scale = float(head.dist(torch.zeros(4)).scale.min().item())
+        entropy = float(head.dist(torch.zeros(4)).entropy().sum().item())
+        self.assertGreater(scale, 0.049)
+        self.assertGreater(entropy, -10.0)
 
 
 class LearnerPhaseTest(unittest.TestCase):
@@ -276,6 +513,103 @@ class LearnerPhaseTest(unittest.TestCase):
             self.assertIn(worker.curriculum.phase, ("done", "p7"))
             ckpts = os.listdir(os.path.join(tmp, "checkpoints"))
             self.assertTrue(any(name.endswith(".pt") for name in ckpts))
+
+    def test_parallel_critic_trains_value_without_the_macro(self):
+        from Agents.MyAgent.agent import macro_feature_dim
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SharedReplayStore(tmp)
+            width = macro_feature_dim(3)
+            library = EpisodeRecord(
+                "library",
+                "p0_predictor",
+                "doctrine-wall",
+                "rule",
+                steps=[_step(
+                    events={"viewpoint": "tactic", "team_reward": 1.0, "done": True},
+                    features={"macro": [0.2] * width, "macro_comms": []},
+                )],
+                meta={"collector": "doctrine-library"},
+            )
+            league = EpisodeRecord(
+                "league",
+                "p0_predictor",
+                "rule-league-wall",
+                "rule",
+                steps=[_step(
+                    events={
+                        "viewpoint": "tactic",
+                        "team_reward": 1.0,
+                        "done": True,
+                        "action_raw": [0.4] * MACRO_OUTPUT_DIM,
+                        "log_prob": -1.0,
+                    },
+                    features={"macro": [0.2] * width, "macro_comms": []},
+                )],
+                meta={"winner": "Red", "scores": {"Red": 1.0, "Blue": 0.0}, "league": "rule"},
+            )
+            store.add_episode(library)
+            worker = LearnerWorker(
+                LearnerConfig(
+                    store_root=tmp,
+                    start_phase="p0_predictor",
+                    require_bc_checkpoint=False,
+                    min_episodes_before_train=1,
+                    critic_batch_episodes=2,
+                    tactical_advantage_batch=0,
+                    sleep_s=0.0,
+                )
+            )
+            worker.curriculum.phase = "p0_predictor"
+            self.assertEqual(worker._parallel_critic_update(), {"critic_parallel_samples": 0.0})
+            store.add_episode(league)
+            macro_before = [param.detach().clone() for param in worker.substitute.macro.parameters()]
+            critic_before = [param.detach().clone() for param in worker.substitute.critic.parameters()]
+            stats = worker._parallel_critic_update()
+            self.assertGreater(stats["critic_parallel_samples"], 0.0)
+            self.assertTrue(all(
+                torch.equal(left, right.detach())
+                for left, right in zip(macro_before, worker.substitute.macro.parameters())
+            ))
+            self.assertTrue(any(
+                not torch.equal(left, right.detach())
+                for left, right in zip(critic_before, worker.substitute.critic.parameters())
+            ))
+            worker.curriculum.phase = "bc"
+            self.assertEqual(worker._parallel_critic_update(), {})
+
+    def test_tactical_advantage_critic_uses_symmetric_targets(self):
+        from Agents.MyAgent.training.tactical_advantage_critic import (
+            TacticalAdvantageCriticConfig,
+            TacticalAdvantageCriticTrainer,
+        )
+
+        substitute = LearnedSubstitute()
+        trainer = TacticalAdvantageCriticTrainer(
+            substitute,
+            TacticalAdvantageCriticConfig(batch_situations=2, frame_length=2, include_mirror=True),
+        )
+        high = trainer.advantage_target({"aggressiveness": 0.9})
+        low = trainer.advantage_target({"aggressiveness": -0.25})
+        self.assertGreater(high, 0.0)
+        self.assertLess(low, 0.0)
+        rows = trainer.build_batch(rng=np.random.default_rng(0))
+        self.assertGreater(len(rows), 0)
+        targets = [target for _feat, target, _meta in rows]
+        self.assertTrue(any(value < 0.0 for value in targets))
+        self.assertTrue(any(value > 0.0 for value in targets))
+        macro_before = [param.detach().clone() for param in substitute.macro.parameters()]
+        critic_before = [param.detach().clone() for param in substitute.critic.parameters()]
+        stats = trainer.fit_rows(rows)
+        self.assertGreater(stats["tactical_advantage_samples"], 0.0)
+        self.assertTrue(all(
+            torch.equal(left, right.detach())
+            for left, right in zip(macro_before, substitute.macro.parameters())
+        ))
+        self.assertTrue(any(
+            not torch.equal(left, right.detach())
+            for left, right in zip(critic_before, substitute.critic.parameters())
+        ))
 
 
 class PredictorUpdateTest(unittest.TestCase):

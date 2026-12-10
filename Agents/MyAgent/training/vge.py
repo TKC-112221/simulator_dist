@@ -2,56 +2,16 @@
 
 from __future__ import annotations
 
-import json
-import os
-from dataclasses import dataclass, field
-
 import numpy as np
 import torch
 
-from Agents.MyAgent.agent import MACRO_OUTPUT_DIM, decode_macro
+from Agents.MyAgent.agent import MACRO_OUTPUT_DIM
 from Agents.MyAgent.training.rl_policy import as_tensor
+from Agents.MyAgent.training.tactical_init import TacticalPool
 
 
 # pose(6) + target_enemy(8) が物理成分。aggressiveness 以降は触らない。
 PHYSICAL_DIM = 14
-
-
-@dataclass
-class TacticalPool:
-    """戦術初期化プール。JSON で追加可能。"""
-
-    entries: list[dict] = field(default_factory=list)
-
-    @classmethod
-    def load(cls, path: str) -> "TacticalPool":
-        if not os.path.isfile(path):
-            return cls(_default_entries())
-        with open(path, encoding="utf-8") as handle:
-            payload = json.load(handle)
-        return cls(list(payload.get("entries", _default_entries())))
-
-    def sample(self, rng=None) -> dict:
-        rng = rng or np.random.default_rng()
-        if not self.entries:
-            return {"name": "default", "pose_bias": [0.0] * 6, "aggressiveness": 0.0}
-        return dict(self.entries[int(rng.integers(0, len(self.entries)))])
-
-    def add(self, entry: dict) -> None:
-        self.entries.append(dict(entry))
-
-    def save(self, path: str) -> None:
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as handle:
-            json.dump({"entries": self.entries}, handle, ensure_ascii=False, indent=2)
-
-
-def _default_entries() -> list[dict]:
-    return [
-        {"name": "formation", "pose_bias": [0.0, 2000.0, 0.0, 0.0, 0.0, 0.0], "aggressiveness": 0.3},
-        {"name": "decoy", "pose_bias": [4000.0, 0.0, 0.0, 0.0, 0.0, 0.0], "aggressiveness": -0.2},
-        {"name": "crank", "pose_bias": [0.0, 0.0, 0.0, 50.0, 0.0, 0.0], "aggressiveness": 0.5},
-    ]
 
 
 def propose_physical_candidates(
@@ -61,11 +21,24 @@ def propose_physical_candidates(
     pool: TacticalPool | None = None,
     rng=None,
 ) -> np.ndarray:
-    """平均マクロ出力から物理成分だけ摂動した候補 (n, MACRO_OUTPUT_DIM)。"""
+    """平均マクロ出力から物理成分だけを変えた候補。通信成分は平均のまま。
+
+    ノイズに加え、現在維持・一様ランダム・急旋回を必ず入れる。
+    """
     rng = rng or np.random.default_rng()
     base = np.asarray(mean_raw, dtype=np.float64).reshape(MACRO_OUTPUT_DIM).copy()
-    candidates = []
-    for index in range(n):
+    candidates = [base.copy()]
+    hold = base.copy()
+    candidates.append(hold)
+    hard = base.copy()
+    hard[:3] = np.clip(-base[:3], -1.0, 1.0)
+    if float(np.max(np.abs(hard[:3]))) < 1e-6:
+        hard[0] = 1.0
+    candidates.append(hard)
+    uniform = base.copy()
+    uniform[:PHYSICAL_DIM] = rng.uniform(-1.0, 1.0, size=PHYSICAL_DIM)
+    candidates.append(uniform)
+    for _index in range(max(int(n), 1)):
         item = base.copy()
         item[:PHYSICAL_DIM] = np.clip(
             item[:PHYSICAL_DIM] + rng.normal(0.0, noise, size=PHYSICAL_DIM),
@@ -75,7 +48,6 @@ def propose_physical_candidates(
         if pool is not None and rng.random() < 0.4:
             entry = pool.sample(rng)
             bias = np.asarray(entry.get("pose_bias", [0.0] * 6), dtype=np.float64)[:6]
-            # pose はデコード後空間に近いが、ここでは raw の先頭 6 に小さなバイアスを足す
             item[:6] = np.clip(item[:6] + bias / 20000.0, -1.0, 1.0)
             if "aggressiveness" in entry:
                 item[14] = float(np.clip(entry["aggressiveness"], -1.0, 1.0))
@@ -108,6 +80,23 @@ def score_candidates_with_critic(
     return np.asarray(scores, dtype=np.float64)
 
 
+def score_candidates_with_future(candidates: np.ndarray, critic_net, feature_fn) -> np.ndarray:
+    """候補ごとの 1 秒後特徴を feature_fn が作り、クリティックがその状態を採点する。"""
+    scores = []
+    with torch.no_grad():
+        for candidate in candidates:
+            feat = np.asarray(feature_fn(candidate), dtype=np.float64).reshape(-1)
+            need = int(getattr(critic_net, "in_dim", feat.size))
+            if feat.size < need:
+                padded = np.zeros(need, dtype=np.float64)
+                padded[: feat.size] = feat
+                feat = padded
+            else:
+                feat = feat[:need]
+            scores.append(float(critic_net(as_tensor(feat)).reshape(-1)[0].item()))
+    return np.asarray(scores, dtype=np.float64)
+
+
 def select_vge_action(
     mean_raw: np.ndarray,
     critic_net,
@@ -117,10 +106,14 @@ def select_vge_action(
     use_vge_prob: float = 0.4,
     pool: TacticalPool | None = None,
     rng=None,
+    feature_fn=None,
 ) -> np.ndarray:
     rng = rng or np.random.default_rng()
     if rng.random() >= use_vge_prob:
         return np.asarray(mean_raw, dtype=np.float64).reshape(MACRO_OUTPUT_DIM)
     candidates = propose_physical_candidates(mean_raw, n=n, pool=pool, rng=rng)
-    scores = score_candidates_with_critic(candidates, critic_net, feature_template)
+    if feature_fn is None:
+        scores = score_candidates_with_critic(candidates, critic_net, feature_template)
+    else:
+        scores = score_candidates_with_future(candidates, critic_net, feature_fn)
     return candidates[int(np.argmax(scores))]

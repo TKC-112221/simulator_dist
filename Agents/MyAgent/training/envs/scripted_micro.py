@@ -61,7 +61,9 @@ def build_scripted_command(observation, phase: str = "p1_micro", step: int = 0, 
         pose = np.concatenate([own.position + direction * speed * 8.0, direction * speed])
         enemy = np.zeros(8, dtype=np.float64)
         permit = np.zeros(NUM_WEAPONS, dtype=np.float64)
-    return CommandVector(pose, enemy, float(x), permit)
+    # Phase 4 は target_pose あり／なしを交互に出す。原点座標と「命令なし」を分ける。
+    has_pose = not (phase == "p4_micro" and (int(step) % 2 == 1))
+    return CommandVector(pose, enemy, float(x), permit, has_target_pose=has_pose)
 
 
 def mutate_frames_for_phase(frames: list[dict], phase: str, rng=None) -> list[dict]:

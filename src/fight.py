@@ -202,6 +202,14 @@ class Fight():
         #             "shuffle": True
         #         }
         #     }
+        # 訓練側が戦術配置を渡したときだけ、戦闘機の初期箱を差し替える。護衛機は残す。
+        override = match_config.get("tactical_initial_states")
+        if isinstance(override, list) and override:
+            escorted = [
+                item for item in match_config["initial_states"]
+                if isinstance(item, dict) and item.get("type") == "escorted"
+            ]
+            match_config["initial_states"] = list(override) + escorted
         self.match_config = match_config
         self.matchMaker = R8ContestMatchMakerForEvaluation({"match_config":match_config})
         self.reverse = False
@@ -414,6 +422,15 @@ class Fight():
             obs, rewards, terminateds, truncateds, infos = self.env.step(actions)
 
             step_count += 1
+            # 収集側が試合のシミュレーション秒数を抑えるときだけ切る。採点ルール自体は変えない。
+            max_sim_time = self.match_config.get("max_sim_time")
+            if max_sim_time is not None:
+                try:
+                    if float(self.env.manager.getElapsedTime()) > float(max_sim_time):
+                        truncateds["__all__"] = True
+                        break
+                except Exception:
+                    pass
 
         finishtime = time.time() - start_time
         print('Time elapsed: {}[s]'.format(finishtime))
@@ -501,6 +518,7 @@ class Fight():
         detail = {
             "finishedTime": finishtime,
             "step_count": step_count,
+            "sim_seconds": float(spentTime),
             "numAlives":{team:float(np.sum([f.isAlive() for f in [f() for f in self.env.manager.getAssets(lambda a:isinstance(a,Fighter) and a.getTeam()==team)]])) for team in self.env.manager.getRuler()().score},
             "endReason":self.env.manager.getRuler()().endReason.name,
             "scores": episodeScores,

@@ -43,6 +43,9 @@ def _cpu_state(blob):
 
 def save_finetune_checkpoint(store, substitute, cycle: int) -> str:
     version = finetune_checkpoint_name(cycle)
+    run_id = getattr(store, "training_run_id", "") or ""
+    if run_id:
+        version = f"{version}-{run_id}"
     return store.publish_checkpoint(_cpu_state(substitute.state_dict()), version)
 
 

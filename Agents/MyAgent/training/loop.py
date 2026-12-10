@@ -27,6 +27,7 @@ from Agents.MyAgent.agent import (
     encode_history,
     encode_micro_target,
     encode_prediction_target,
+    micro_imitation_loss,
     entity_local,
     micro_features,
     parse_step,
@@ -222,7 +223,7 @@ class TrainingLoop:
                     # 教師は「command に理想追従したルールミクロ」
                     teacher_action = self.rule.micro.act(observation, prediction, danger, command)
                     target = torch.as_tensor(encode_micro_target(teacher_action), dtype=torch.float32)
-                    loss = torch.mean((raw - target) ** 2)
+                    loss = micro_imitation_loss(raw, target)
                     optim.zero_grad()
                     loss.backward()
                     nn.utils.clip_grad_norm_(params, 1.0)

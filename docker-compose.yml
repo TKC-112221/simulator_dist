@@ -2,14 +2,14 @@ services:
   dev1:
     build:
       context: .
-      dockerfile: dockerfiles/Dockerfile.gpu
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: 1
-              capabilities: [gpu]
+      dockerfile: dockerfiles/Dockerfile.cpu
+    #deploy:
+    #  resources:
+    #    reservations:
+    #      devices:
+    #        - driver: nvidia
+    #          count: 1
+    #          capabilities: [gpu]
     container_name: atla5
     ports:
       - "8080:8080"

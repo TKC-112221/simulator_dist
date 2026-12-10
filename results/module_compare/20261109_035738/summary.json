@@ -1,0 +1,872 @@
+{
+ "subject_color": "Red",
+ "rule_baseline_score": 0.6012066365007541,
+ "pairings": [
+  {
+   "subject": "none",
+   "subject_modules": [],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 68.93721723556519,
+     "step_count": 489,
+     "numAlives": {
+      "Blue": 0.0,
+      "Red": 2.0
+     },
+     "scores": {
+      "Blue": 0.21176470588235297,
+      "Red": 0.788235294117647
+     },
+     "subject_score": 0.788235294117647,
+     "hit_rate": 0.2941176470588235,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 83.76819443702698,
+     "step_count": 533,
+     "numAlives": {
+      "Blue": 0.0,
+      "Red": 3.0
+     },
+     "scores": {
+      "Blue": 0.18461538461538474,
+      "Red": 0.8153846153846153
+     },
+     "subject_score": 0.8153846153846153,
+     "hit_rate": 0.3846153846153846,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 85.85996103286743,
+     "step_count": 595,
+     "numAlives": {
+      "Blue": 3.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.7999999999999999,
+      "Red": 0.20000000000000007
+     },
+     "subject_score": 0.20000000000000007,
+     "hit_rate": 0.33333333333333337,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 2,
+   "loss": 1,
+   "draw": 0,
+   "mean_subject_score": 0.6012066365007541,
+   "mean_hit_rate": 0.3373554550025138,
+   "score_minus_rule_baseline": 0.0
+  },
+  {
+   "subject": "none",
+   "subject_modules": [],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 67.65669107437134,
+     "step_count": 202,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 70.27894306182861,
+     "step_count": 202,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 70.94877409934998,
+     "step_count": 202,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  },
+  {
+   "subject": "predictor",
+   "subject_modules": [
+    "predictor"
+   ],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 114.33926463127136,
+     "step_count": 736,
+     "numAlives": {
+      "Blue": 2.0,
+      "Red": 2.0
+     },
+     "scores": {
+      "Blue": 0.24705882352941178,
+      "Red": 0.7529411764705882
+     },
+     "subject_score": 0.7529411764705882,
+     "hit_rate": 0.17647058823529416,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 136.355806350708,
+     "step_count": 821,
+     "numAlives": {
+      "Blue": 0.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.20000000000000007,
+      "Red": 0.7999999999999999
+     },
+     "subject_score": 0.7999999999999999,
+     "hit_rate": 0.33333333333333337,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 93.9290087223053,
+     "step_count": 540,
+     "numAlives": {
+      "Blue": 3.0,
+      "Red": 1.0
+     },
+     "scores": {
+      "Blue": 0.7857142857142857,
+      "Red": 0.2142857142857143
+     },
+     "subject_score": 0.2142857142857143,
+     "hit_rate": 0.2857142857142857,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 2,
+   "loss": 1,
+   "draw": 0,
+   "mean_subject_score": 0.5890756302521009,
+   "mean_hit_rate": 0.26517273576097106,
+   "score_minus_rule_baseline": -0.012131006248653264
+  },
+  {
+   "subject": "predictor",
+   "subject_modules": [
+    "predictor"
+   ],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 88.13114428520203,
+     "step_count": 242,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 96.20361113548279,
+     "step_count": 242,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 87.81326627731323,
+     "step_count": 242,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  },
+  {
+   "subject": "danger_model",
+   "subject_modules": [
+    "danger_model"
+   ],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 106.73785471916199,
+     "step_count": 556,
+     "numAlives": {
+      "Blue": 4.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.825,
+      "Red": 0.17500000000000004
+     },
+     "subject_score": 0.17500000000000004,
+     "hit_rate": 0.41666666666666663,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 88.964919090271,
+     "step_count": 443,
+     "numAlives": {
+      "Blue": 0.0,
+      "Red": 3.0
+     },
+     "scores": {
+      "Blue": 0.20000000000000007,
+      "Red": 0.7999999999999999
+     },
+     "subject_score": 0.7999999999999999,
+     "hit_rate": 0.33333333333333337,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "ELIMINATION",
+     "finishedTime": 109.73117852210999,
+     "step_count": 513,
+     "numAlives": {
+      "Blue": 0.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.19285714285714295,
+      "Red": 0.807142857142857
+     },
+     "subject_score": 0.807142857142857,
+     "hit_rate": 0.3571428571428571,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 2,
+   "loss": 1,
+   "draw": 0,
+   "mean_subject_score": 0.594047619047619,
+   "mean_hit_rate": 0.36904761904761907,
+   "score_minus_rule_baseline": -0.007159017453135075
+  },
+  {
+   "subject": "danger_model",
+   "subject_modules": [
+    "danger_model"
+   ],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 68.09376835823059,
+     "step_count": 180,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 69.91076993942261,
+     "step_count": 180,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 70.44880604743958,
+     "step_count": 180,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  },
+  {
+   "subject": "macro",
+   "subject_modules": [
+    "macro"
+   ],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 155.7815661430359,
+     "step_count": 771,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.8666666666666666,
+      "Red": 0.13333333333333341
+     },
+     "subject_score": 0.13333333333333341,
+     "hit_rate": 0.5555555555555556,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 147.11182951927185,
+     "step_count": 718,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.8666666666666666,
+      "Red": 0.13333333333333341
+     },
+     "subject_score": 0.13333333333333341,
+     "hit_rate": 0.5555555555555556,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 132.49417352676392,
+     "step_count": 628,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.8875,
+      "Red": 0.11250000000000004
+     },
+     "subject_score": 0.11250000000000004,
+     "hit_rate": 0.625,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 0,
+   "loss": 3,
+   "draw": 0,
+   "mean_subject_score": 0.12638888888888897,
+   "mean_hit_rate": 0.5787037037037037,
+   "score_minus_rule_baseline": -0.4748177476118651
+  },
+  {
+   "subject": "macro",
+   "subject_modules": [
+    "macro"
+   ],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 71.31951427459717,
+     "step_count": 204,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 72.56658911705017,
+     "step_count": 204,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 79.91223478317261,
+     "step_count": 204,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  },
+  {
+   "subject": "micro",
+   "subject_modules": [
+    "micro"
+   ],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 129.9358525276184,
+     "step_count": 483,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 130.03545808792114,
+     "step_count": 474,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "ELIMINATION",
+     "finishedTime": 215.93299317359924,
+     "step_count": 1151,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 0.0
+     },
+     "scores": {
+      "Blue": 0.8387777777777777,
+      "Red": 0.16122222222222227
+     },
+     "subject_score": 0.16122222222222227,
+     "hit_rate": 0.5555555555555556,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 2,
+   "loss": 1,
+   "draw": 0,
+   "mean_subject_score": 0.5204074074074074,
+   "mean_hit_rate": 0.1851851851851852,
+   "score_minus_rule_baseline": -0.08079922909334669
+  },
+  {
+   "subject": "micro",
+   "subject_modules": [
+    "micro"
+   ],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 85.9371931552887,
+     "step_count": 254,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 88.92873406410217,
+     "step_count": 254,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 89.53356862068176,
+     "step_count": 254,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  },
+  {
+   "subject": "all",
+   "subject_modules": [
+    "danger_model",
+    "macro",
+    "micro",
+    "predictor"
+   ],
+   "opponent": "rule",
+   "fights": [
+    {
+     "winner": "Blue",
+     "endReason": "PENALTY",
+     "finishedTime": 191.06529426574707,
+     "step_count": 605,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.7272727272727272,
+      "Red": 0.2727272727272728
+     },
+     "subject_score": 0.2727272727272728,
+     "hit_rate": 0.09090909090909094,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 161.5442316532135,
+     "step_count": 601,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 2.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Blue",
+     "endReason": "PENALTY",
+     "finishedTime": 191.44862937927246,
+     "step_count": 605,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 4.0
+     },
+     "scores": {
+      "Blue": 0.7272727272727272,
+      "Red": 0.2727272727272728
+     },
+     "subject_score": 0.2727272727272728,
+     "hit_rate": 0.09090909090909094,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 1,
+   "loss": 2,
+   "draw": 0,
+   "mean_subject_score": 0.4151515151515152,
+   "mean_hit_rate": 0.06060606060606063,
+   "score_minus_rule_baseline": -0.1860551213492389
+  },
+  {
+   "subject": "all",
+   "subject_modules": [
+    "danger_model",
+    "macro",
+    "micro",
+    "predictor"
+   ],
+   "opponent": "learned",
+   "fights": [
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 97.59065794944763,
+     "step_count": 233,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 100.54163360595703,
+     "step_count": 233,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    },
+    {
+     "winner": "Red",
+     "endReason": "PENALTY",
+     "finishedTime": 101.03711342811584,
+     "step_count": 233,
+     "numAlives": {
+      "Blue": 5.0,
+      "Red": 5.0
+     },
+     "scores": {
+      "Blue": 0.30000000000000004,
+      "Red": 0.7
+     },
+     "subject_score": 0.7,
+     "hit_rate": 0.0,
+     "error": false,
+     "red_error_message": "",
+     "blue_error_message": ""
+    }
+   ],
+   "win": 3,
+   "loss": 0,
+   "draw": 0,
+   "mean_subject_score": 0.6999999999999998,
+   "mean_hit_rate": 0.0,
+   "score_minus_rule_baseline": 0.09879336349924572
+  }
+ ]
+}

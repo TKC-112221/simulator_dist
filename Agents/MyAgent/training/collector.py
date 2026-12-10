@@ -7,20 +7,29 @@
 
 from __future__ import annotations
 
+import json
 import os
 import time
 import uuid
 from dataclasses import dataclass
 
+import numpy as np
 import torch
 
 from Agents.MyAgent.agent import LearnedSubstitute
 from Agents.MyAgent.training.bc import BehaviorCloningTrainer, collect_bc_episode_with_features
-from Agents.MyAgent.training.recording import MetricsLogger, TrajectoryBuffer
+from Agents.MyAgent.training.recording import MetricsLogger, TrajectoryBuffer, split_episode_by_team
 from Agents.MyAgent.training.rollout import collect_micro_rl_episode
 from Agents.MyAgent.training.outcomes import stamp_terminal
 from Agents.MyAgent.training.runtime_sink import FightEpisodeSink, install_sink
-from Agents.MyAgent.training.shared_buffer import SharedReplayStore
+from Agents.MyAgent.training.shared_buffer import SharedReplayStore, _subsample_steps
+from Agents.MyAgent.training.tactical_init import (
+    TacticalPool,
+    clear_opening_aggressiveness,
+    fighter_groups,
+    set_opening_aggressiveness,
+    uses_tactical_init,
+)
 
 
 @dataclass
@@ -29,8 +38,10 @@ class CollectorConfig:
     mode: str = "offline"  # offline | fight
     source: str = "rule"  # rule | selfplay
     phase: str = "collect"
-    max_episodes: int = 500
-    max_bytes: int = 2_000_000_000
+    max_episodes: int = 200
+    max_bytes: int = 800_000_000
+    # 保存前にステップを間引く。長い試合の 100MB JSON が学習時 OOM の主因。
+    max_episode_steps: int = 384
     poll_checkpoint_s: float = 2.0
     # fight 用（validate.py 相当の既定を軽量化）
     myagent_module_path: str = "Agents/MyAgent"
@@ -41,6 +52,12 @@ class CollectorConfig:
     color: str = "Red"
     time_out: float = 3.0
     youth: int = 0
+    # True なら相手も MyAgent のドクトリンにし、両陣営の軌跡を別エピソードで残す。
+    use_roster: bool = True
+    # 学習中の方策を混ぜず、ドクトリン同士の試合だけをルールバッファへ書く。
+    rule_league: bool = False
+    # この秒数を超えた試合はバッファへ書かない。同じ組み合わせも再戦しない。
+    max_match_seconds: float = 500.0
 
 
 class EpisodeCollector:
@@ -51,7 +68,10 @@ class EpisodeCollector:
             max_episodes=config.max_episodes,
             max_bytes=config.max_bytes,
         )
+        os.makedirs(os.path.join(config.store_root, "collector"), exist_ok=True)
         self.events = MetricsLogger(os.path.join(config.store_root, "collector", "events.jsonl"))
+        self._roster_cursor = 0
+        self._done_matchups = self._load_done_matchups()
 
     def collect_offline(self, frame_episodes: list[list[dict]], count: int | None = None) -> int:
         """オフラインフレームから軌道を書く。ミクロ RL 位相では確率的ロールアウト。"""
@@ -107,20 +127,44 @@ class EpisodeCollector:
             version = "rule-teacher"
             checkpoint = None
 
+        if self.config.rule_league:
+            source = "rule"
+            version = "rule-league"
+        roster = self._next_unused_roster(source) if self.config.use_roster else None
+        if self.config.use_roster and roster is None:
+            self._note("matchups_exhausted", source=source, done=float(len(self._done_matchups)))
+            time.sleep(2.0)
+            return None
+        matchup_key = self._matchup_key(roster, source) if roster is not None else ""
+        sides = self._apply_roster_env(source, checkpoint, version, roster)
+        if self.config.rule_league:
+            for spec in sides.values():
+                doctrine = str(spec.get("doctrine") or "rule")
+                spec["source"] = "rule"
+                spec["viewpoint"] = "tactic"
+                spec["policy_version"] = f"rule-league-{doctrine}"
         os.environ["MYAGENT_RECORD"] = "1"
         os.environ["MYAGENT_PHASE"] = self.config.phase
-        if source == "selfplay" and checkpoint:
-            os.environ["MYAGENT_CHECKPOINT"] = checkpoint
-            os.environ.pop("MYAGENT_FORCE_RULE", None)
-        else:
-            os.environ.pop("MYAGENT_CHECKPOINT", None)
-            os.environ["MYAGENT_FORCE_RULE"] = "1"
+        if roster is None:
+            if source == "selfplay" and checkpoint:
+                from Agents.MyAgent.agent import ACTION_LEARNED_MODULES
 
+                os.environ["MYAGENT_CHECKPOINT"] = checkpoint
+                os.environ["MYAGENT_LEARNED_MODULES"] = ",".join(ACTION_LEARNED_MODULES)
+                os.environ.pop("MYAGENT_FORCE_RULE", None)
+            else:
+                os.environ.pop("MYAGENT_CHECKPOINT", None)
+                os.environ.pop("MYAGENT_LEARNED_MODULES", None)
+                os.environ["MYAGENT_FORCE_RULE"] = "1"
+
+        opponent_path = "Agents/MyAgent" if roster is not None else self.config.opponent_module_path
+        if roster is not None:
+            self.config.color = roster["learner_color"]
         validator = BaseValidator(
             myagent_id=self.config.myagent_id,
             myagent_module_path=self.config.myagent_module_path,
             opponent_id=self.config.opponent_id,
-            opponent_module_path=self.config.opponent_module_path,
+            opponent_module_path=opponent_path,
             common_dir=self.config.common_dir,
             youth=bool(self.config.youth),
         )
@@ -129,6 +173,8 @@ class EpisodeCollector:
         else:
             red, blue = validator.agent_info, validator.opponent_info
 
+        scenario = self._roster_scenario(roster, source) if roster is not None else self._sample_tactical_scenario()
+        self._arm_value_guided_exploration(scenario)
         match_info = make_match_info(
             red=red,
             blue=blue,
@@ -143,6 +189,10 @@ class EpisodeCollector:
         )
         # make_match_info は replay=False だと replay キーを付けないことがある
         match_info["replay"] = False
+        match_info["max_sim_time"] = float(self.config.max_match_seconds)
+        if scenario and scenario.get("fighters"):
+            match_info["tactical_scenario"] = scenario
+            match_info["tactical_initial_states"] = fighter_groups(scenario)
 
         sink = FightEpisodeSink()
         episode_id = f"fight-{int(time.time())}-{uuid.uuid4().hex[:6]}"
@@ -152,17 +202,43 @@ class EpisodeCollector:
             policy_version=version if source == "selfplay" else "rule-teacher",
             source=source,
             color=self.config.color,
+            tactical=str((scenario or {}).get("name") or ""),
+            doctrine=str((roster or {}).get("doctrine") or ""),
+            matchup=matchup_key,
         )
         install_sink(sink)
         path = None
         winner = ""
-        self._note("fight_begin", source=source)
+        self._note(
+            "fight_begin",
+            source=source,
+            tactical=str((scenario or {}).get("name") or ""),
+            doctrine=str((roster or {}).get("doctrine") or ""),
+            learner=str((roster or {}).get("learner_color") or self.config.color),
+            matchup=matchup_key,
+        )
         try:
             fighting = Fight(match_info)
             fighting.make_matchInfo()
             fighting.set_match()
             winner, detail = fighting.run(False)
             episode = sink.finish()
+            sim_seconds = self._episode_sim_seconds(episode, detail)
+            if sim_seconds > float(self.config.max_match_seconds):
+                if matchup_key:
+                    self._mark_matchup_done(matchup_key, reason="overtime", seconds=sim_seconds)
+                self._note(
+                    "discard_overtime",
+                    source=source,
+                    winner=str(winner),
+                    seconds=float(sim_seconds),
+                    limit=float(self.config.max_match_seconds),
+                    matchup=matchup_key,
+                    steps=float(len(episode.steps) if episode is not None else 0),
+                )
+                return None
+            if matchup_key:
+                self._mark_matchup_done(matchup_key, reason="saved", seconds=sim_seconds)
             if episode is not None and episode.steps:
                 episode.meta.update(
                     {
@@ -171,28 +247,357 @@ class EpisodeCollector:
                         "scores": detail.get("scores"),
                         "step_count": detail.get("step_count"),
                         "error": detail.get("error"),
+                        "sim_seconds": sim_seconds,
+                        "matchup": matchup_key,
                     }
                 )
-                stamp_terminal(episode)
-                path = self.store.add_episode(episode)
-                self._note(
-                    "saved",
-                    source=episode.source,
-                    steps=float(len(episode.steps)),
-                    winner=str(winner),
-                )
+                pieces = split_episode_by_team(episode, sides) if sides else [episode]
+                saved = []
+                for piece in pieces:
+                    if not piece.steps:
+                        continue
+                    piece.meta.update(
+                        {
+                            "winner": winner,
+                            "endReason": detail.get("endReason"),
+                            "scores": detail.get("scores"),
+                            "step_count": detail.get("step_count"),
+                            "error": detail.get("error"),
+                            "sim_seconds": sim_seconds,
+                            "matchup": matchup_key,
+                            "league": "rule" if self.config.rule_league else piece.meta.get("league", ""),
+                        }
+                    )
+                    stamp_terminal(piece)
+                    before_steps = len(piece.steps)
+                    if self._downsample_episode(piece):
+                        self._note(
+                            "downsample_episode",
+                            source=piece.source,
+                            before=float(before_steps),
+                            after=float(len(piece.steps)),
+                            limit=float(self.config.max_episode_steps),
+                            matchup=matchup_key,
+                        )
+                    saved.append(self.store.add_episode(piece))
+                    self._note(
+                        "saved",
+                        source=piece.source,
+                        steps=float(len(piece.steps)),
+                        winner=str(winner),
+                        team=str(piece.meta.get("team") or ""),
+                        viewpoint=str(piece.meta.get("viewpoint") or ""),
+                        doctrine=str(piece.meta.get("doctrine") or ""),
+                        seconds=float(sim_seconds),
+                        matchup=matchup_key,
+                    )
+                path = saved[-1] if saved else None
             else:
-                self._note("empty_episode", source=source, winner=str(winner))
+                self._note("empty_episode", source=source, winner=str(winner), matchup=matchup_key)
         except Exception as exc:
-            self._note("error", source=source, error=f"{type(exc).__name__}: {exc}")
+            self._note("error", source=source, error=f"{type(exc).__name__}: {exc}", matchup=matchup_key)
             raise
         finally:
             install_sink(None)
-            os.environ.pop("MYAGENT_RECORD", None)
-            os.environ.pop("MYAGENT_FORCE_RULE", None)
-            os.environ.pop("MYAGENT_PHASE", None)
-        self._collect_scripted_micro()
+            self._clear_roster_env()
+            clear_opening_aggressiveness()
+        if not self.config.rule_league:
+            self._collect_scripted_micro()
         return path
+
+    def collect_doctrine_library(self) -> int:
+        """各ドクトリンを、両陣営の向きでルール教師としてバッファへ書く。"""
+        from Agents.MyAgent.agent import (
+            ObservationHistory,
+            build_rule_based_pipeline,
+            config_for_doctrine,
+            parse_step,
+        )
+        from Agents.MyAgent.doctrines import DOCTRINES
+        from Agents.MyAgent.training.bc import attach_bc_features
+        from Agents.MyAgent.training.tactical_init import element_frames
+
+        written = 0
+        for item in DOCTRINES:
+            config = config_for_doctrine(item.name)
+            for team, sign in (("Red", 1.0), ("Blue", -1.0)):
+                pipeline = build_rule_based_pipeline(config)
+                frames = element_frames(team, sign)
+                buffer = TrajectoryBuffer(keep_last=4)
+                episode = buffer.start_episode(
+                    f"doctrine-{item.name}-{team}",
+                    self.config.phase,
+                    policy_version=f"doctrine-{item.name}",
+                    source="rule",
+                    doctrine=item.name,
+                    formation=item.formation,
+                    tactic=item.tactic,
+                    aggression=float(item.aggression),
+                    viewpoint="tactic",
+                    team=team,
+                    collector="doctrine-library",
+                )
+                history_frames = []
+                for frame in frames:
+                    history_frames.append(frame)
+                    history = ObservationHistory(tuple(parse_step(item_frame) for item_frame in history_frames))
+                    step = pipeline.step(history)
+                    features = attach_bc_features(history, step)
+                    # ドクトリン短軌道にも危険度の教師を残す（実被弾が無いのでルール危険度を代理）。
+                    danger_proxy = float(getattr(getattr(step, "danger", None), "danger_index", 0.0) or 0.0)
+                    buffer.add_pipeline_step(
+                        episode,
+                        step,
+                        teacher=step,
+                        features=features,
+                        events={
+                            "doctrine": item.name,
+                            "intent": pipeline.macro.last_intent,
+                            "viewpoint": "tactic",
+                            "reward": 0.0,
+                            "team_reward": 0.0,
+                            "danger_label": danger_proxy,
+                        },
+                    )
+                self.store.add_episode(episode)
+                written += 1
+        self._note("doctrine_library", episodes=float(written))
+        return written
+
+    def _matchup_ledger_path(self) -> str:
+        return os.path.join(self.config.store_root, "collector", "matchups_done.jsonl")
+
+    def _load_done_matchups(self) -> set[str]:
+        path = self._matchup_ledger_path()
+        done: set[str] = set()
+        if not os.path.isfile(path):
+            return done
+        try:
+            with open(path, encoding="utf-8") as handle:
+                for line in handle:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        payload = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    key = str(payload.get("key") or "").strip()
+                    if key:
+                        done.add(key)
+        except OSError:
+            return done
+        return done
+
+    def _mark_matchup_done(self, key: str, *, reason: str, seconds: float = 0.0) -> None:
+        key = str(key or "").strip()
+        if not key:
+            return
+        self._done_matchups.add(key)
+        path = self._matchup_ledger_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        row = {"ts": time.time(), "key": key, "reason": reason, "seconds": float(seconds)}
+        with open(path, "a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def _matchup_key(self, roster: dict | None, source: str) -> str:
+        if not roster:
+            return ""
+        kind = "rule-league" if self.config.rule_league else str(source or "rule")
+        return "|".join(
+            (
+                kind,
+                str(roster.get("red") or ""),
+                str(roster.get("blue") or ""),
+                str(roster.get("situation") or ""),
+            )
+        )
+
+    def _downsample_episode(self, episode) -> bool:
+        limit = int(self.config.max_episode_steps)
+        if limit <= 0 or episode is None or len(episode.steps) <= limit:
+            return False
+        episode.steps = _subsample_steps(list(episode.steps), limit)
+        meta = dict(episode.meta or {})
+        meta["downsampled_to"] = int(limit)
+        episode.meta = meta
+        return True
+
+    def _episode_sim_seconds(self, episode, detail: dict | None) -> float:
+        detail = detail or {}
+        for key in ("sim_seconds", "elapsed"):
+            if key in detail:
+                try:
+                    return float(detail[key])
+                except (TypeError, ValueError):
+                    pass
+        times = []
+        if episode is not None:
+            for step in episode.steps or []:
+                try:
+                    times.append(float(getattr(step, "time", 0.0)))
+                except (TypeError, ValueError):
+                    continue
+        if times:
+            return float(max(times))
+        try:
+            return float(detail.get("step_count") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _roster_at(self, cursor: int) -> dict:
+        from Agents.MyAgent.doctrines import doctrine_names
+        from Agents.MyAgent.training.tactical_situations import situation_by_index
+
+        names = doctrine_names()
+        count = len(names)
+        featured = names[(cursor // 2) % count]
+        other = names[((cursor // 2) + count // 2) % count]
+        situation = situation_by_index(cursor)
+        learner_is_red = cursor % 2 == 0
+        learner_color = "Red" if learner_is_red else "Blue"
+        opponent_color = "Blue" if learner_is_red else "Red"
+        if learner_is_red:
+            red_name, blue_name = other, featured
+        else:
+            red_name, blue_name = featured, other
+        return {
+            "doctrine": featured,
+            "other": other,
+            "learner_color": learner_color,
+            "opponent_color": opponent_color,
+            "red": red_name,
+            "blue": blue_name,
+            "situation": situation["name"],
+        }
+
+    def _next_roster(self) -> dict:
+        cursor = int(self._roster_cursor)
+        self._roster_cursor = cursor + 1
+        return self._roster_at(cursor)
+
+    def _next_unused_roster(self, source: str) -> dict | None:
+        """未実施のドクトリン×配置だけを返す。尽きたら None。"""
+        from Agents.MyAgent.doctrines import doctrine_names
+        from Agents.MyAgent.training.tactical_situations import tactical_situations
+
+        period = max(1, len(doctrine_names()) * max(1, len(tactical_situations())) * 2)
+        for _ in range(period):
+            roster = self._next_roster()
+            key = self._matchup_key(roster, source)
+            if key and key not in self._done_matchups:
+                return roster
+        return None
+
+    def _apply_roster_env(self, source: str, checkpoint: str | None, version: str, roster: dict | None) -> dict:
+        """両陣営のドクトリンと、分割保存用のラベルを決める。ロスター無しなら空。"""
+        self._clear_roster_env()
+        if roster is None:
+            return {}
+        from Agents.MyAgent.doctrines import get_doctrine
+
+        def spec(name: str, source_name: str, viewpoint: str, opponent: str, policy: str) -> dict:
+            item = get_doctrine(name)
+            return {
+                "source": source_name,
+                "policy_version": policy,
+                "viewpoint": viewpoint,
+                "doctrine": name if viewpoint == "tactic" else "",
+                "opponent_doctrine": opponent,
+                "formation": item.formation if item is not None and viewpoint == "tactic" else "",
+                "tactic": item.tactic if item is not None and viewpoint == "tactic" else "",
+                "aggression": float(item.aggression) if item is not None and viewpoint == "tactic" else "",
+            }
+
+        if source == "selfplay" and checkpoint:
+            from Agents.MyAgent.agent import ACTION_LEARNED_MODULES
+
+            learner = roster["learner_color"]
+            opponent = roster["opponent_color"]
+            modules = ",".join(ACTION_LEARNED_MODULES)
+            os.environ[f"MYAGENT_{learner.upper()}_CHECKPOINT"] = checkpoint
+            # 収集中の学習側は全枠を載せる。本番の危険度ハイブリッド既定とは別で、
+            # explore が macro/micro.net から log_prob を書くために必要。
+            os.environ[f"MYAGENT_{learner.upper()}_LEARNED_MODULES"] = modules
+            os.environ[f"MYAGENT_{opponent.upper()}_FORCE_RULE"] = "1"
+            os.environ[f"MYAGENT_{opponent.upper()}_DOCTRINE"] = roster["doctrine"]
+            return {
+                learner: spec("", "selfplay", "counter", roster["doctrine"], version or "learner"),
+                opponent: spec(
+                    roster["doctrine"],
+                    "rule",
+                    "tactic",
+                    "learner",
+                    f"doctrine-{roster['doctrine']}",
+                ),
+            }
+        os.environ["MYAGENT_RED_FORCE_RULE"] = "1"
+        os.environ["MYAGENT_BLUE_FORCE_RULE"] = "1"
+        os.environ["MYAGENT_RED_DOCTRINE"] = roster["red"]
+        os.environ["MYAGENT_BLUE_DOCTRINE"] = roster["blue"]
+        return {
+            "Red": spec(roster["red"], "rule", "tactic", roster["blue"], f"doctrine-{roster['red']}"),
+            "Blue": spec(roster["blue"], "rule", "tactic", roster["red"], f"doctrine-{roster['blue']}"),
+        }
+
+    def _roster_scenario(self, roster: dict, source: str) -> dict:
+        import copy
+
+        from Agents.MyAgent.training.tactical_init import (
+            clear_opening_aggressiveness,
+            scenario_for_doctrine,
+            set_opening_aggressiveness,
+        )
+        from Agents.MyAgent.training.tactical_situations import situation_by_name
+
+        clear_opening_aggressiveness()
+        featured = situation_by_name(str(roster.get("situation") or ""))
+        if featured is None:
+            featured = scenario_for_doctrine(roster["doctrine"])
+        featured = copy.deepcopy(featured)
+        if source == "selfplay":
+            set_opening_aggressiveness(featured, team=roster["opponent_color"])
+        else:
+            set_opening_aggressiveness(featured, team="Red")
+            set_opening_aggressiveness(featured, team="Blue")
+        return featured
+
+    def _clear_roster_env(self) -> None:
+        for key in (
+            "MYAGENT_RECORD",
+            "MYAGENT_FORCE_RULE",
+            "MYAGENT_PHASE",
+            "MYAGENT_CHECKPOINT",
+            "MYAGENT_LEARNED_MODULES",
+            "MYAGENT_DOCTRINE",
+            "MYAGENT_VGE",
+        ):
+            os.environ.pop(key, None)
+        for team in ("RED", "BLUE"):
+            for suffix in ("DOCTRINE", "FORCE_RULE", "CHECKPOINT", "LEARNED_MODULES"):
+                os.environ.pop(f"MYAGENT_{team}_{suffix}", None)
+
+    def _arm_value_guided_exploration(self, scenario: dict | None) -> None:
+        """マクロ局面の試合のうち約 40% で VGE を使う。オフポリシー初期配置なら約 80%。"""
+        phase = self.config.phase
+        if phase not in {"p5_macro", "p6_hindsight"}:
+            os.environ.pop("MYAGENT_VGE", None)
+            return
+        offpolicy = str((scenario or {}).get("source") or "") == "offpolicy"
+        probability = 0.8 if offpolicy else 0.4
+        if np.random.random() < probability:
+            os.environ["MYAGENT_VGE"] = "1"
+        else:
+            os.environ.pop("MYAGENT_VGE", None)
+
+    def _sample_tactical_scenario(self) -> dict | None:
+        if not uses_tactical_init(self.config.phase):
+            clear_opening_aggressiveness()
+            return None
+        pool = TacticalPool.ensure(os.path.join(self.config.store_root, "tactical_pool.json"))
+        scenario = pool.sample()
+        set_opening_aggressiveness(scenario if scenario.get("fighters") else None)
+        return scenario
 
     def _note(self, event: str, **metrics) -> None:
         """試合の開始と保存を、学習更新を待たずに collector/events.jsonl へ出す。"""

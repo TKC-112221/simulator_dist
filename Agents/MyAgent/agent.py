@@ -86,6 +86,13 @@ TARGET_ENEMY_DIM = 8
 # [方向 xyz, 正規化距離, スロット, 残弾レシオ, 生存, 予備]
 
 POSE_DIM = 6  # 目標位置 xyz + 目標速度 xyz
+# マクロ出力の中で射撃許可ロジットが始まる位置。連続値の tanh とは別扱い。
+MACRO_PERMIT_INDEX = POSE_DIM + TARGET_ENEMY_DIM + 1
+# fromDirAndVel が実際に読むミクロ出力。pitch / yaw / roll / desired_speed は使わない。
+MICRO_FLIGHT_INDICES = (3, 4, 5, 6)  # accel, desired_direction xyz
+MICRO_LAUNCH_INDEX = 8
+# 発射は稀なので、BCE では非発射側に引っ張られないよう正例を重くする。
+FIRE_POS_WEIGHT = 8.0
 INITIAL_ENEMY_MISSILES = 4
 
 # Specific Energy をこの値で割って feedback の energy_state にする。
@@ -416,12 +423,14 @@ class CommandVector:
     target_enemy: np.ndarray
     aggressiveness_scalar: float
     weapon_permit: np.ndarray
+    has_target_pose: bool = True
 
     def __post_init__(self) -> None:
         self.target_pose = as_vec(self.target_pose, POSE_DIM, "command.target_pose")
         self.target_enemy = as_vec(self.target_enemy, TARGET_ENEMY_DIM, "command.target_enemy")
         self.aggressiveness_scalar = float(self.aggressiveness_scalar)
         self.weapon_permit = as_vec(self.weapon_permit, NUM_WEAPONS, "command.weapon_permit")
+        self.has_target_pose = bool(self.has_target_pose)
 
     def as_arrays(self) -> dict[str, np.ndarray]:
         return {
@@ -429,6 +438,7 @@ class CommandVector:
             "target_enemy": self.target_enemy.copy(),
             "aggressiveness_scalar": np.array([self.aggressiveness_scalar], dtype=np.float64),
             "weapon_permit": self.weapon_permit.copy(),
+            "has_target_pose": np.array([1.0 if self.has_target_pose else 0.0], dtype=np.float64),
         }
 
 
@@ -627,6 +637,7 @@ def missile_threat(
     burn_time: float,
     gimbal_rad: float,
     lethal_radius: float,
+    los_rate: float = 0.0,
 ) -> tuple[float, float]:
     """現在の速度を保ったとき、誘導弾が自機へ届く運動学的な脅威。
 
@@ -662,8 +673,12 @@ def missile_threat(
     # 計画書の運動学的無力化: 誘導弾が自機より十分速くないときは脅威を下げる。
     speed_factor = 0.15 if missile_speed < own_speed * 1.1 and distance > lethal_radius else 1.0
     belief = 0.4 + 0.6 * clip(confidence, 0.0, 1.0)
+    # 比例航法: LOS レートが 0 に近いほど命中コース。大きいほど回避が効いている。
+    # レートが測れていない（0）ときは既存の運動学脅威をそのまま使う。
+    rate = abs(float(los_rate))
+    los_factor = float(np.exp(-rate / 0.05)) if rate > 1e-4 else 1.0
     threat = clip(
-        speed_factor * reach * gimbal_factor * closing_factor * max(pointing, 0.0) * belief,
+        speed_factor * reach * gimbal_factor * closing_factor * max(pointing, 0.0) * belief * los_factor,
         0.0,
         1.0,
     )
@@ -725,8 +740,15 @@ class StatePredictor(Component):
     name = "state_predictor"
 
     @abstractmethod
-    def predict(self, history: ObservationHistory) -> StatePrediction:
-        """自機・味方・敵機・双方の誘導弾の予測位置・速度・確信度と、敵側エネルギーの合計。"""
+    def predict(
+        self,
+        history: ObservationHistory,
+        command: CommandVector | None = None,
+    ) -> StatePrediction:
+        """自機・味方・敵機・双方の誘導弾の予測位置・速度・確信度と、敵側エネルギーの合計。
+
+        command を渡すと、自機だけはその命令を 1 秒実行した未来になる。
+        """
 
 
 class StaticThreatModel(Component):
@@ -825,8 +847,9 @@ class CentralizedCritic(Component):
         predictions: tuple[StatePrediction, ...],
         threats: tuple[ThreatOutput, ...],
         weapon_counts: tuple[WeaponCountOutput, ...],
+        truth: dict | None = None,
     ) -> float:
-        """複数機の状態に対するスカラー価値。"""
+        """複数機の状態に対するスカラー価値。truth は訓練時の未探知情報。"""
 
 
 # --- contracts.py ---
@@ -980,8 +1003,8 @@ def check_ally_comms(comms: tuple[CommunicationVector, ...] | list[Communication
 
 """同じプロセス内の味方マクロが通信ベクトルを受け渡すための置き場。
 
-シミュレータの共有メモリとは別に、このアーキテクチャの通信インターフェースを
-そのまま流す。後段のエージェントが先に動いた機体の今ステップの通信を読む。
+今ステップの送信は current に置き、read は前ステップの全員分だけを返す。
+同じステップ内の実行順で、先に動いた機体だけが読まれる非対称は起きない。
 """
 
 
@@ -989,20 +1012,35 @@ def check_ally_comms(comms: tuple[CommunicationVector, ...] | list[Communication
 
 class TeamCommBus:
     def __init__(self) -> None:
-        self._messages: dict[tuple[str, str], CommunicationVector] = {}
+        self._current: dict[tuple[str, str], CommunicationVector] = {}
+        self._previous: dict[tuple[str, str], CommunicationVector] = {}
+        self._time: float | None = None
 
     def reset(self) -> None:
-        self._messages.clear()
+        self._current.clear()
+        self._previous.clear()
+        self._time = None
+
+    def begin_step(self, time: float) -> None:
+        """時刻が進んだ最初の機体が、前ステップの送信を全員の受信バッファへ移す。"""
+        time = float(time)
+        if self._time is None:
+            self._time = time
+            return
+        if time > self._time + 1e-6 or time + 0.5 < self._time:
+            self._previous = self._current
+            self._current = {}
+            self._time = time
 
     def publish(self, team: str, message: CommunicationVector) -> None:
-        self._messages[(str(team), message.source_id)] = message
+        self._current[(str(team), message.source_id)] = message
 
     def read(self, team: str, source_id: str) -> tuple[CommunicationVector, ...]:
         team = str(team)
         source_id = str(source_id)
         return tuple(
             message
-            for (message_team, message_id), message in self._messages.items()
+            for (message_team, message_id), message in self._previous.items()
             if message_team == team and message_id != source_id
         )
 
@@ -1188,7 +1226,7 @@ RHead / RTail そのものはシミュレータの getRmax が要るため、
 """
 
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -1220,6 +1258,19 @@ class RuleBasedConfig:
     lethal_radius_m: float = 30.0
     nose_align_deg: float = 25.0
     aggressiveness_grid: tuple[float, ...] = (-1.0, -0.5, 0.0, 0.5, 1.0)
+    # 空なら従来の単一ルール。名前があるときだけ編隊・戦術・攻撃性を切り替える。
+    doctrine: str = ""
+    formation: str = ""
+    tactic: str = ""
+    approach_aggression: float = 0.75
+    spacing_m: float = 0.0
+    trail_m: float = 0.0
+    altitude_split_m: float = 0.0
+    flank_deg: float = 0.0
+    crank_deg: float = 70.0
+    crank_hold_s: float = 10.0
+    split_targets: bool = False
+    cold_wing: bool = False
 
 
 def _match_series(history: ObservationHistory, kind: str, entity_id: str):
@@ -1242,9 +1293,10 @@ def _match_series(history: ObservationHistory, kind: str, entity_id: str):
     return found
 
 
-def _extrapolate(samples, horizon: float) -> tuple[np.ndarray, np.ndarray, float]:
-    """等加速度で horizon 秒先を外挿する。サンプルが 1 点なら等速。"""
+def _extrapolate(samples, horizon: float, acceleration_hint=None) -> tuple[np.ndarray, np.ndarray, float]:
+    """等加速度で horizon 秒先を外挿する。差分が取れないときは観測加速度を使う。"""
     time, step_dt, position, velocity = samples[-1]
+    hint = np.zeros(3, dtype=np.float64) if acceleration_hint is None else np.asarray(acceleration_hint, dtype=np.float64)
     if len(samples) >= 2:
         prev_time, _, _, prev_velocity = samples[-2]
         dt = time - prev_time
@@ -1252,13 +1304,65 @@ def _extrapolate(samples, horizon: float) -> tuple[np.ndarray, np.ndarray, float
         if dt < 1e-4:
             dt = step_dt if step_dt > 1e-4 else 1.0
         acceleration = (velocity - prev_velocity) / dt
+        if float(np.linalg.norm(acceleration)) < 1e-3 and float(np.linalg.norm(hint)) > 1e-3:
+            acceleration = hint
         confidence = min(1.0, 0.45 + 0.2 * (len(samples) - 1))
     else:
-        acceleration = np.zeros(3, dtype=np.float64)
+        acceleration = hint if float(np.linalg.norm(hint)) > 1e-3 else np.zeros(3, dtype=np.float64)
         confidence = 0.35
     next_velocity = velocity + acceleration * horizon
     next_position = position + velocity * horizon + 0.5 * acceleration * horizon * horizon
     return next_position, next_velocity, confidence
+
+
+def _command_future(observation: StepObservation, command: CommandVector, horizon: float) -> tuple[np.ndarray, np.ndarray]:
+    """候補 command を horizon 秒実行した自機の位置と速度。"""
+    own = observation.ownship
+    if not command.has_target_pose:
+        acceleration = np.asarray(own.acceleration, dtype=np.float64)
+        velocity = own.velocity + acceleration * horizon
+        position = own.position + own.velocity * horizon + 0.5 * acceleration * horizon * horizon
+        return position, velocity
+    desired = np.asarray(command.target_pose[3:6], dtype=np.float64)
+    if float(np.linalg.norm(desired)) < 1.0:
+        offset = np.asarray(command.target_pose[:3], dtype=np.float64) - own.position
+        desired = unit(offset, own.velocity) * max(own.speed, 1.0)
+    return own.position + desired * horizon, desired
+
+
+def _condition_prediction(
+    prediction: StatePrediction,
+    observation: StepObservation,
+    command: CommandVector | None,
+    horizon: float,
+) -> StatePrediction:
+    """自機の予測だけを、候補行動を取った 1 秒後へ置き換える。"""
+    if command is None:
+        return prediction
+    position, velocity = _command_future(observation, command, horizon)
+    altitude = float(-position[2]) + observation.ownship.altitude - float(-observation.ownship.position[2])
+    energy = specific_energy(position, velocity, altitude=altitude)
+    replaced = False
+    entities = []
+    for entity in prediction.entities:
+        if entity.kind == "ownship" and entity.entity_id == observation.ownship.entity_id:
+            entities.append(PredictedEntity(
+                entity.entity_id, "ownship", position, velocity, entity.confidence, energy,
+            ))
+            replaced = True
+        else:
+            entities.append(entity)
+    if not replaced:
+        entities.insert(0, PredictedEntity(
+            observation.ownship.entity_id, "ownship", position, velocity, 0.5, energy,
+        ))
+    return StatePrediction(
+        horizon_s=prediction.horizon_s,
+        entities=tuple(entities),
+        enemy_energy_total=prediction.enemy_energy_total,
+        enemy_missile_energy_total=prediction.enemy_missile_energy_total,
+        mean_confidence=prediction.mean_confidence,
+    )
 
 
 class _MissileMemory:
@@ -1270,41 +1374,75 @@ class _MissileMemory:
 
 
 class RuleBasedEnemyWeaponCounter(EnemyWeaponCounter):
-    """truth ID の一致に加え、外挿位置がゲート内なら再検知とみなす。"""
+    """truth ID の一致に加え、外挿位置がゲート内なら再検知とみなす。
+
+    台帳と誘導弾メモリはエピソード中ずっと残す。履歴窓（最大 8 ステップ）から
+    発射が押し出されても残弾は初期値に戻さない。呼び出し側が別の previous へ
+    分岐したときだけ、渡された履歴を最初から再生する。
+    """
 
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
+        self.reset()
+
+    def reset(self) -> None:
+        super().reset()
+        self._remaining: dict[str, int] = {}
+        self._memories: list[_MissileMemory] = []
+        self._last_time: float | None = None
+        self._anchor: WeaponCountOutput | None = None
 
     def step(
         self,
         history: ObservationHistory,
         previous: WeaponCountOutput | None,
     ) -> WeaponCountOutput:
-        # previous は再帰モデル用の入力。この実装は履歴を最初から再生するので
-        # 隠れ状態を持たず、previous の有無で残弾が変わらない。
-        del previous
-        remaining: dict[str, int] = {}
-        memories: list[_MissileMemory] = []
+        latest_time = float(history.latest.time)
+        continues = (
+            previous is not None
+            and previous is self._anchor
+            and self._last_time is not None
+            and latest_time > self._last_time + 1e-6
+        )
+        if continues:
+            for step in history.steps:
+                if float(step.time) > self._last_time + 1e-6:
+                    self._ingest(step)
+        else:
+            self._remaining = {}
+            self._memories = []
+            for step in history.steps:
+                self._ingest(step)
+        self._last_time = latest_time
+        output = self._pack(history.latest)
+        self._anchor = output
+        return output
+
+    def _ingest(self, step: StepObservation) -> None:
         initial = self.config.initial_enemy_missiles
-        for step in history.steps:
-            for enemy in step.enemies:
-                remaining.setdefault(enemy.entity_id, initial)
-            for missile in step.enemy_missiles:
-                if self._is_redetection(memories, missile, step.time):
-                    self._refresh(memories, missile, step.time)
-                    continue
-                shooter = self._assign_shooter(missile, step, remaining)
-                if shooter is not None and remaining.get(shooter, 0) > 0:
-                    remaining[shooter] -= 1
-                memories.append(
-                    _MissileMemory(missile.entity_id, missile.position.copy(), missile.velocity.copy(), step.time)
-                )
-        latest = history.latest
+        for enemy in step.enemies:
+            self._remaining.setdefault(enemy.entity_id, initial)
+        for missile in step.enemy_missiles:
+            if self._is_redetection(self._memories, missile, step.time):
+                self._refresh(self._memories, missile, step.time)
+                continue
+            shooter = self._assign_shooter(missile, step, self._remaining)
+            if shooter is not None and self._remaining.get(shooter, 0) > 0:
+                self._remaining[shooter] -= 1
+            self._memories.append(
+                _MissileMemory(missile.entity_id, missile.position.copy(), missile.velocity.copy(), step.time)
+            )
+
+    def _pack(self, latest: StepObservation) -> WeaponCountOutput:
+        initial = self.config.initial_enemy_missiles
         enemy_ids = tuple(enemy.entity_id for enemy in latest.enemies)
-        counts = np.array([remaining.get(entity_id, initial) for entity_id in enemy_ids], dtype=np.float64)
+        counts = np.array(
+            [self._remaining.get(entity_id, initial) for entity_id in enemy_ids],
+            dtype=np.float64,
+        )
         ratios = counts / float(initial) if initial > 0 else np.zeros_like(counts)
-        ledger_ids = tuple(remaining.keys())
-        ledger = np.array([remaining[entity_id] for entity_id in ledger_ids], dtype=np.float64)
+        ledger_ids = tuple(self._remaining.keys())
+        ledger = np.array([self._remaining[entity_id] for entity_id in ledger_ids], dtype=np.float64)
         team_remaining = int(np.sum(ledger)) if ledger.size else 0
         capacity = max(len(ledger_ids) * initial, 1)
         team_ratio = 0.0 if not ledger_ids else team_remaining / capacity
@@ -1367,7 +1505,7 @@ class RuleBasedStatePredictor(StatePredictor):
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
 
-    def predict(self, history: ObservationHistory) -> StatePrediction:
+    def predict(self, history: ObservationHistory, command: CommandVector | None = None) -> StatePrediction:
         horizon = self.config.prediction_horizon_s
         latest = history.latest
         entities: list[PredictedEntity] = []
@@ -1383,18 +1521,19 @@ class RuleBasedStatePredictor(StatePredictor):
             entities.append(self._predict_track(history, "friend_missile", missile, horizon, 1.0))
         enemy_energy = sum(entity.energy for entity in entities if entity.kind == "enemy")
         missile_energy = sum(entity.energy for entity in entities if entity.kind == "enemy_missile")
-        mean_confidence = float(np.mean([entity.confidence for entity in entities]))
-        return StatePrediction(
+        mean_confidence = float(np.mean([entity.confidence for entity in entities])) if entities else 0.0
+        prediction = StatePrediction(
             horizon_s=horizon,
             entities=tuple(entities),
             enemy_energy_total=float(enemy_energy),
             enemy_missile_energy_total=float(missile_energy),
             mean_confidence=mean_confidence,
         )
+        return _condition_prediction(prediction, latest, command, horizon)
 
     def _predict_ownship(self, history: ObservationHistory, ownship: OwnshipState, horizon: float) -> PredictedEntity:
         samples = _match_series(history, "ownship", ownship.entity_id)
-        position, velocity, confidence = _extrapolate(samples, horizon)
+        position, velocity, confidence = _extrapolate(samples, horizon, ownship.acceleration)
         # 観測高度と -z の差（座標系のバイアス）を予測位置にも足す。
         altitude = float(-position[2]) + ownship.altitude - float(-ownship.position[2])
         energy = specific_energy(position, velocity, altitude=altitude)
@@ -1410,8 +1549,13 @@ class RuleBasedStatePredictor(StatePredictor):
     ) -> PredictedEntity:
         samples = _match_series(history, kind, entity.entity_id)
         if not samples:
-            samples = [(history.latest.time, entity.position, entity.velocity)]
-        position, velocity, confidence = _extrapolate(samples, horizon)
+            samples = [(
+                history.latest.time,
+                history.latest.dt,
+                np.asarray(entity.position, dtype=np.float64),
+                np.asarray(entity.velocity, dtype=np.float64),
+            )]
+        position, velocity, confidence = _extrapolate(samples, horizon, getattr(entity, "acceleration", None))
         confidence = clip(confidence * confidence_scale, 0.0, 1.0)
         energy = max(0.0, specific_energy(position, velocity))
         return PredictedEntity(entity.entity_id, kind, position, velocity, confidence, energy)
@@ -1452,6 +1596,7 @@ class RuleBasedStaticThreatModel(StaticThreatModel):
                 self.config.burn_time_s,
                 gimbal,
                 self.config.lethal_radius_m,
+                float(np.linalg.norm(missile.direction_rate)),
             )
             per_missile.append((missile.entity_id, threat))
             energy_total += energy
@@ -1492,6 +1637,18 @@ class RuleBasedMacroAgent(MacroAgent):
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
         self.last_intent = "ADVANCE"
+        self._crank_until = -1.0
+        self._withdraw_until = -1.0
+        self._prev_flying = 0
+        self._prev_remaining = None
+
+    def reset(self) -> None:
+        super().reset()
+        self.last_intent = "ADVANCE"
+        self._crank_until = -1.0
+        self._withdraw_until = -1.0
+        self._prev_flying = 0
+        self._prev_remaining = None
 
     def act(
         self,
@@ -1503,11 +1660,12 @@ class RuleBasedMacroAgent(MacroAgent):
         ally_comms: tuple[CommunicationVector, ...],
         feedback: FeedbackVector,
     ) -> MacroOutput:
-        del feedback  # インターフェースとしては受け取る。戦術の本体は現在の脅威と危険度バッチ。
         observation = history.latest
         own = observation.ownship
+        self._update_shot_memory(observation)
         target, slot = self._select_target(observation, prediction, weapon_count, ally_comms)
         aggressiveness, intent = self._choose_aggressiveness(observation, threat, danger_batch, target)
+        aggressiveness, intent = self._apply_feedback(aggressiveness, intent, feedback, threat)
         self.last_intent = intent
         direction, pose = self._command_pose(observation, prediction, target, intent)
         permit = self._weapon_permit(observation, target, intent)
@@ -1524,25 +1682,115 @@ class RuleBasedMacroAgent(MacroAgent):
         )
         return MacroOutput(communication, command)
 
+    def _update_shot_memory(self, observation: StepObservation) -> None:
+        """自弾が増えた／残弾が減った直後にクランクタイマーを入れる（loft-shoot-and-crank）。"""
+        own = observation.ownship
+        remaining = int(own.remaining_missiles)
+        flying = int(own.flying_missiles)
+        prev_remaining = self._prev_remaining
+        shot = False
+        if prev_remaining is not None and remaining < prev_remaining:
+            shot = True
+        if flying > int(self._prev_flying):
+            shot = True
+        if shot:
+            hold = max(float(self.config.crank_hold_s), 6.0)
+            self._crank_until = max(float(self._crank_until), float(observation.time) + hold)
+        self._prev_flying = flying
+        self._prev_remaining = remaining
+
+    def _apply_feedback(self, aggressiveness, intent, feedback, threat) -> tuple[float, str]:
+        """前ステップのエネルギーと危険度で、攻めの強さだけを一段下げる。"""
+        energy = float(feedback.energy_state)
+        danger = float(feedback.danger_index)
+        missiles_left = float(feedback.weapon_state[0]) if feedback.weapon_state.size else 1.0
+        # 初回のゼロベクトルは未観測。ここで WITHDRAW にすると開始直後の教師が壊れる。
+        if energy <= 0.0 and missiles_left <= 0.0 and danger <= 0.0:
+            return aggressiveness, intent
+        if missiles_left <= 0.0 and intent in ("APPROACH", "ADVANCE"):
+            return min(aggressiveness, -0.2), "WITHDRAW"
+        if energy < 0.35 and intent in ("APPROACH", "ADVANCE") and float(threat.threat_index) < 0.45:
+            return min(aggressiveness, 0.15), "APPROACH"
+        if danger > 0.7 and aggressiveness > 0.0 and float(threat.threat_index) > 0.2:
+            lowered = "EVADE" if float(threat.threat_index) >= 0.45 else "WITHDRAW"
+            return min(aggressiveness, 0.0), lowered
+        return aggressiveness, intent
+
     def _choose_aggressiveness(self, observation, threat, danger_batch, target) -> tuple[float, str]:
+        if self.config.doctrine:
+            return self._doctrine_aggressiveness(observation, threat, target)
         breaking = False
+        engagement = 1.0
         if target is not None:
             engagement = normalized_engagement_range(
                 target.position, observation.ownship.position, self.config.r_head_m, self.config.r_tail_m
             )
             breaking = engagement <= self.config.k_break
+        # 近距離・高脅威はハード回避。遠めのミサイルはノッチ／ビームで運動学的に無力化する。
         if threat.threat_index >= self.config.threat_evade or (breaking and threat.threat_index >= 0.2):
             if danger_batch:
                 chosen = min(danger_batch, key=lambda item: (item.danger_index, -item.aggressiveness_scalar))
                 return chosen.aggressiveness_scalar, "EVADE"
             return -1.0, "EVADE"
+        if observation.enemy_missiles and threat.threat_index >= 0.22:
+            if danger_batch:
+                chosen = min(danger_batch, key=lambda item: (item.danger_index, -item.aggressiveness_scalar))
+                return min(float(chosen.aggressiveness_scalar), -0.6), "NOTCH"
+            return -0.85, "NOTCH"
+        # 射撃直後は機首を外してシーカー／誘導を崩す（BVR loft-shoot-and-crank）。
+        if float(observation.time) < float(self._crank_until) and threat.threat_index < self.config.threat_evade:
+            return 0.05, "CRANK"
         if target is None:
             return 0.0, "ADVANCE"
         if breaking:
             return -0.5, "WITHDRAW"
+        # 脅威があるときだけ危険度バッチで攻撃性を選ぶ。平穏な接近は従来どおり 0.75。
+        if danger_batch and (threat.threat_index >= 0.15 or observation.enemy_missiles):
+            approachable = [item for item in danger_batch if item.aggressiveness_scalar >= 0.0]
+            pool = approachable or list(danger_batch)
+            chosen = min(pool, key=lambda item: (item.danger_index, -item.aggressiveness_scalar))
+            return float(np.clip(chosen.aggressiveness_scalar, 0.25, 1.0)), "APPROACH"
         return 0.75, "APPROACH"
 
+    def _doctrine_aggressiveness(self, observation, threat, target) -> tuple[float, str]:
+        from Agents.MyAgent.doctrines import classify_intent, slot_index
+
+        own = observation.ownship
+        ally_ids = [ally.entity_id for ally in observation.allies]
+        slot, _count = slot_index(own.entity_id, ally_ids)
+        engagement = 1.0
+        breaking = False
+        if target is not None:
+            engagement = normalized_engagement_range(
+                target.position, own.position, self.config.r_head_m, self.config.r_tail_m
+            )
+            breaking = engagement <= self.config.k_break
+        aggression, intent, crank_until, withdraw_until = classify_intent(
+            tactic=self.config.tactic,
+            aggression=self.config.approach_aggression,
+            threat=float(threat.threat_index),
+            threat_evade=float(self.config.threat_evade),
+            engagement=float(engagement),
+            breaking=breaking,
+            has_target=target is not None,
+            has_missile=bool(observation.enemy_missiles),
+            slot=slot,
+            time=float(observation.time),
+            crank_until=float(self._crank_until),
+            withdraw_until=float(self._withdraw_until),
+            k_shoot=float(self.config.k_shoot),
+            crank_hold_s=float(self.config.crank_hold_s),
+            cold_wing=bool(self.config.cold_wing),
+        )
+        self._crank_until = crank_until
+        self._withdraw_until = withdraw_until
+        return aggression, intent
+
     def _select_target(self, observation, prediction, weapon_count, ally_comms):
+        if self.config.doctrine and self.config.split_targets:
+            split = self._split_target(observation, prediction)
+            if split is not None:
+                return split
         enemies = list(observation.enemies)
         if not enemies:
             return None, 0
@@ -1564,6 +1812,24 @@ class RuleBasedMacroAgent(MacroAgent):
             return aimed, index
         return enemy, index
 
+    def _split_target(self, observation, prediction):
+        """編隊スロットごとに別の敵を割り当てる。"""
+        from Agents.MyAgent.doctrines import slot_index
+
+        enemies = list(observation.enemies)
+        if not enemies:
+            return None
+        own = observation.ownship
+        slot, _count = slot_index(own.entity_id, [ally.entity_id for ally in observation.allies])
+        ordered = sorted(enumerate(enemies), key=lambda item: norm(item[1].position - own.position))
+        index, enemy = ordered[slot % len(ordered)]
+        predicted = {entity.entity_id: entity for entity in prediction.of_kind("enemy")}
+        future = predicted.get(enemy.entity_id)
+        if future is not None and future.confidence >= 0.5:
+            aimed = KinematicState(enemy.entity_id, future.position, future.velocity, alive=enemy.alive)
+            return aimed, index
+        return enemy, index
+
     def _supported_slot(self, ally_comms, enemy_count: int) -> int | None:
         for comm in ally_comms:
             if comm.values[COMM_COVER] > 0.5 or comm.values[COMM_SALVO] > 0.5:
@@ -1574,6 +1840,8 @@ class RuleBasedMacroAgent(MacroAgent):
         return None
 
     def _command_pose(self, observation, prediction, target, intent):
+        if self.config.doctrine:
+            return self._doctrine_pose(observation, prediction, target, intent)
         own = observation.ownship
         speed = max(self.config.nominal_speed, self.config.minimum_v)
         # 初期ルールベースと同じく、未探知の前進は陣営の前方、離脱だけが後方。
@@ -1584,6 +1852,26 @@ class RuleBasedMacroAgent(MacroAgent):
                 (self.config.h_evasion - own.altitude) / 500.0,
                 self.config.theta_evasion_deg,
                 self.config.theta_normal_deg,
+            )
+        elif intent in ("NOTCH", "BEAM", "CRANK"):
+            reference = observation.team_forward
+            if target is not None:
+                reference = target.position - own.position
+            elif observation.enemy_missiles:
+                nearest = min(
+                    observation.enemy_missiles,
+                    key=lambda missile: norm(missile.position - own.position),
+                )
+                reference = nearest.position - own.position
+            angle = 90.0 if intent == "NOTCH" else float(self.config.crank_deg or 70.0)
+            if intent == "BEAM":
+                angle = max(angle, 80.0)
+            sign = 1.0 if int(abs(hash(own.entity_id))) % 2 == 0 else -1.0
+            horizontal = rotate_horizontal(reference, float(np.deg2rad(sign * angle)))
+            pitch_deg = clip(
+                (self.config.h_evasion - own.altitude) / 800.0,
+                -abs(self.config.theta_normal_deg),
+                abs(self.config.theta_normal_deg),
             )
         elif intent == "WITHDRAW":
             horizontal = -unit(observation.team_forward)
@@ -1605,6 +1893,12 @@ class RuleBasedMacroAgent(MacroAgent):
             horizontal = unit(offset, observation.team_forward)
             distance = norm(target.position - own.position)
             altitude_command = self.config.h_normal if distance > 40000.0 else float(-target.position[2])
+            # 射程手前では少しロフトしてから撃つ（BVR loft-shoot）。
+            engagement = normalized_engagement_range(
+                target.position, own.position, self.config.r_head_m, self.config.r_tail_m
+            )
+            if engagement <= self.config.k_shoot * 1.35:
+                altitude_command = max(altitude_command, own.altitude + 800.0)
             pitch_deg = clip(
                 (altitude_command - own.altitude) / 800.0,
                 -abs(self.config.theta_normal_deg),
@@ -1616,6 +1910,52 @@ class RuleBasedMacroAgent(MacroAgent):
         pose_position = own.position + pose_velocity * 8.0
         pose = np.concatenate([pose_position, pose_velocity])
         return direction, pose
+
+    def _doctrine_pose(self, observation, prediction, target, intent):
+        from Agents.MyAgent.doctrines import aim_direction, altitude_command, slot_index
+
+        own = observation.ownship
+        speed = max(self.config.nominal_speed, self.config.minimum_v)
+        ally_ids = [ally.entity_id for ally in observation.allies]
+        slot, _count = slot_index(own.entity_id, ally_ids)
+        target_position = None if target is None else target.position
+        horizontal = aim_direction(
+            own.position,
+            observation.team_forward,
+            [ally.position for ally in observation.allies],
+            own.entity_id,
+            ally_ids,
+            target_position,
+            intent,
+            formation=self.config.formation,
+            tactic=self.config.tactic,
+            spacing_m=self.config.spacing_m,
+            trail_m=self.config.trail_m,
+            flank_deg=self.config.flank_deg,
+            crank_deg=self.config.crank_deg,
+        )
+        if horizontal is None:
+            horizontal = self._evade_direction(observation, prediction)
+        if intent == "EVADE":
+            pitch_limit_low = self.config.theta_evasion_deg
+            pitch_limit_high = self.config.theta_normal_deg
+            altitude_target = self.config.h_evasion
+        elif intent == "WITHDRAW":
+            pitch_limit_low = -abs(self.config.theta_withdraw_deg)
+            pitch_limit_high = abs(self.config.theta_withdraw_deg)
+            altitude_target = self.config.h_evasion
+        else:
+            pitch_limit_low = -abs(self.config.theta_normal_deg)
+            pitch_limit_high = abs(self.config.theta_normal_deg)
+            altitude_target = altitude_command(
+                slot, self.config.formation, self.config.h_normal, self.config.altitude_split_m
+            )
+        horizontal = self._keep_inside(observation, horizontal)
+        pitch_deg = clip((altitude_target - own.altitude) / 800.0, pitch_limit_low, pitch_limit_high)
+        direction = direction_with_pitch(horizontal, pitch_deg)
+        pose_velocity = direction * speed
+        pose_position = own.position + pose_velocity * 8.0
+        return direction, np.concatenate([pose_position, pose_velocity])
 
     def _evade_direction(self, observation: StepObservation, prediction: StatePrediction) -> np.ndarray:
         own = observation.ownship
@@ -1652,7 +1992,9 @@ class RuleBasedMacroAgent(MacroAgent):
     def _weapon_permit(self, observation: StepObservation, target, intent: str) -> np.ndarray:
         permit = np.zeros(NUM_WEAPONS, dtype=np.float64)
         own = observation.ownship
-        if intent == "EVADE" or target is None:
+        if intent in ("EVADE", "NOTCH", "DRAG", "BEAM", "CRANK") or target is None:
+            return permit
+        if self.config.doctrine and self.config.tactic == "sniper" and intent == "WITHDRAW":
             return permit
         if not own.launchable or own.remaining_missiles <= 0:
             return permit
@@ -1686,7 +2028,7 @@ class RuleBasedMacroAgent(MacroAgent):
         intent, confidence, permit,
     ) -> CommunicationVector:
         values = np.zeros(COMM_DIM, dtype=np.float64)
-        values[COMM_COVER] = 1.0 if intent == "EVADE" else 0.0
+        values[COMM_COVER] = 1.0 if intent in ("EVADE", "NOTCH", "BEAM") else 0.0
         values[COMM_SALVO] = 1.0 if permit[0] > 0.5 else 0.0
         if enemy_count <= 1:
             values[COMM_TARGET_SLOT] = 0.0
@@ -1699,6 +2041,27 @@ class RuleBasedMacroAgent(MacroAgent):
         return CommunicationVector(own.entity_id, values)
 
 
+def match_command_target(observation: StepObservation, target_enemy) -> str:
+    """command.target_enemy の方向と最も揃う敵を選ぶ。方向が無ければ先頭。"""
+    enemies = observation.enemies
+    if not enemies:
+        return ""
+    desired = np.asarray(target_enemy, dtype=np.float64).reshape(-1)
+    if desired.size < 3 or norm(desired[:3]) < 0.5:
+        return enemies[0].entity_id
+    desired_u = unit(desired[:3])
+    best = enemies[0]
+    best_score = -2.0
+    own = observation.ownship.position
+    for enemy in enemies:
+        direction = unit(enemy.position - own)
+        score = float(np.dot(direction, desired_u))
+        if score > best_score:
+            best_score = score
+            best = enemy
+    return best.entity_id
+
+
 class RuleBasedMicroAgent(MicroAgent):
     """target_pose への追従。発射は weapon_permit と機首整合の両方を満たすときだけ。"""
 
@@ -1708,16 +2071,21 @@ class RuleBasedMicroAgent(MicroAgent):
     def act(self, observation, prediction, danger, command) -> MicroAction:
         del prediction
         own = observation.ownship
-        target_position = command.target_pose[:3]
-        target_velocity = command.target_pose[3:6]
-        offset = target_position - own.position
-        distance = norm(offset)
-        if distance > 1500.0:
-            direction = unit(offset, own.forward)
+        if command.has_target_pose:
+            target_position = command.target_pose[:3]
+            target_velocity = command.target_pose[3:6]
+            offset = target_position - own.position
+            distance = norm(offset)
+            if distance > 1500.0:
+                direction = unit(offset, own.forward)
+            else:
+                direction = unit(target_velocity, own.forward)
+            desired_speed = max(norm(target_velocity), self.config.minimum_v)
         else:
-            direction = unit(target_velocity, own.forward)
+            # target_pose なし。原点座標と「命令が無い」を区別し、現在の速度方向を維持する。
+            direction = unit(own.velocity, own.forward)
+            desired_speed = max(own.speed, self.config.minimum_v)
         direction = limit_heading_rate(direction, own.velocity, self.config.cmd_delta_az_deg)
-        desired_speed = max(norm(target_velocity), self.config.minimum_v)
         pitch, yaw, roll = self._attitude(own, direction, command.aggressiveness_scalar)
         accel = self._accel(own, desired_speed)
         launch = self._obey_weapon(own, command)
@@ -1793,21 +2161,7 @@ class RuleBasedMicroAgent(MicroAgent):
         return alignment >= float(np.cos(np.deg2rad(self.config.nose_align_deg)))
 
     def _target_id(self, observation: StepObservation, command: CommandVector) -> str:
-        if not observation.enemies:
-            return ""
-        # embedding のスロットは 0〜1。一番近い敵を、embedding 方向との一致で選ぶ。
-        desired = command.target_enemy[:3]
-        if norm(desired) < 0.5:
-            return observation.enemies[0].entity_id
-        best = observation.enemies[0]
-        best_score = -2.0
-        for enemy in observation.enemies:
-            direction = unit(enemy.position - observation.ownship.position)
-            score = float(np.dot(direction, unit(desired)))
-            if score > best_score:
-                best_score = score
-                best = enemy
-        return best.entity_id
+        return match_command_target(observation, command.target_enemy)
 
 
 class RuleBasedCentralizedCritic(CentralizedCritic):
@@ -1816,7 +2170,8 @@ class RuleBasedCentralizedCritic(CentralizedCritic):
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
 
-    def evaluate(self, histories, predictions, threats, weapon_counts) -> float:
+    def evaluate(self, histories, predictions, threats, weapon_counts, truth=None) -> float:
+        del truth
         if not histories:
             return 0.0
         total = 0.0
@@ -1832,7 +2187,8 @@ class RuleBasedCentralizedCritic(CentralizedCritic):
 
 """エンティティ Transformer・時系列・CTDE Attention 付きネット。
 
-出力層は原則 0 初期化。未学習時はルールベースに近い残差 0 から始まる。
+連続量の最終層は 0 初期化。射撃許可と発射は同じ線形層のロジットで、
+0 は閾値の手前なので未学習時は撃たない。ルール出力への残差加算ではない。
 """
 
 
@@ -1847,7 +2203,6 @@ ENTITY_MODEL_DIM = 64
 ENTITY_HEADS = 4
 ENTITY_LAYERS = 2
 COMM_CONTEXT_DIM = 32
-TEMPORAL_HIDDEN = 64
 
 
 def _trunk(in_dim: int, hidden: int = HIDDEN) -> nn.Sequential:
@@ -1882,9 +2237,13 @@ class DeltaNet(nn.Module):
         self.trunk = _trunk(in_dim, hidden)
         self.head = _zero_linear(hidden, out_dim)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def pre_activation(self, features: torch.Tensor) -> tuple[torch.Tensor, bool]:
         features, squeeze = _as_batch(features)
-        out = torch.tanh(self.head(self.trunk(features)))
+        return self.head(self.trunk(features)), squeeze
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        raw, squeeze = self.pre_activation(features)
+        out = torch.tanh(raw)
         return out.reshape(-1) if squeeze else out
 
 
@@ -2068,7 +2427,12 @@ class MacroNet(nn.Module):
         if context.dim() == 1:
             context = context.unsqueeze(0)
         merged = torch.cat((features, pooled, context), dim=-1)
-        out = self.policy(merged)
+        raw, _policy_squeeze = self.policy.pre_activation(merged)
+        out = torch.tanh(raw)
+        permit = slice(MACRO_PERMIT_INDEX, MACRO_PERMIT_INDEX + NUM_WEAPONS)
+        if out.shape[-1] >= MACRO_PERMIT_INDEX + NUM_WEAPONS:
+            out = out.clone()
+            out[..., permit] = raw[..., permit]
         return out.reshape(-1) if squeeze else out
 
 
@@ -2160,19 +2524,15 @@ class DangerNet(nn.Module):
 
 
 class MicroNet(nn.Module):
-    """短い時系列 GRU + コマンド特徴のミクロ方策。"""
+    """自機と command だけのミクロ方策。発射次元は tanh せずロジットのまま返す。"""
 
     def __init__(self, feature_dim: int, action_dim: int, step_dim: int, hidden: int = HIDDEN):
         super().__init__()
         self.in_dim = feature_dim
         self.out_dim = action_dim
         self.step_dim = step_dim
-        self.temporal = nn.GRU(step_dim, TEMPORAL_HIDDEN, num_layers=1, batch_first=True)
-        self.feature_proj = _trunk(feature_dim, hidden)
-        fused = hidden + TEMPORAL_HIDDEN
-        self.fuse = nn.Sequential(nn.Linear(fused, hidden), nn.Tanh())
+        self.trunk = _trunk(feature_dim, hidden)
         self.head = _zero_linear(hidden, action_dim)
-        self.flat_only = DeltaNet(feature_dim, action_dim, hidden=hidden)
 
     def forward(
         self,
@@ -2180,24 +2540,13 @@ class MicroNet(nn.Module):
         history_seq: torch.Tensor | None = None,
         lengths: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if history_seq is None or history_seq.numel() == 0:
-            return self.flat_only(features)
+        del history_seq, lengths
         features, squeeze = _as_batch(features)
-        if history_seq.dim() == 2:
-            history_seq = history_seq.unsqueeze(0).expand(features.shape[0], -1, -1)
-        if lengths is None:
-            _, hidden = self.temporal(history_seq)
-        else:
-            packed = nn.utils.rnn.pack_padded_sequence(
-                history_seq,
-                lengths.detach().cpu().long(),
-                batch_first=True,
-                enforce_sorted=False,
-            )
-            _, hidden = self.temporal(packed)
-        temporal = hidden[-1]
-        body = self.fuse(torch.cat((self.feature_proj(features), temporal), dim=-1))
-        out = torch.tanh(self.head(body))
+        raw = self.head(self.trunk(features))
+        out = torch.tanh(raw)
+        if out.shape[-1] > MICRO_LAUNCH_INDEX:
+            out = out.clone()
+            out[..., MICRO_LAUNCH_INDEX] = raw[..., MICRO_LAUNCH_INDEX]
         return out.reshape(-1) if squeeze else out
 
 
@@ -2222,7 +2571,7 @@ class CriticNet(nn.Module):
     def __init__(self, agent_dim: int, hidden: int = HIDDEN, model_dim: int = ENTITY_MODEL_DIM):
         super().__init__()
         self.agent_dim = agent_dim
-        self.flat_dim = agent_dim * 2 + 1
+        self.flat_dim = critic_feature_dim()
         self.in_dim = self.flat_dim  # critic_features と同じ長さ（互換）
         self.model_dim = model_dim
         self.input = nn.Linear(agent_dim, model_dim)
@@ -2231,6 +2580,8 @@ class CriticNet(nn.Module):
         self.trunk = _trunk(model_dim, hidden)
         self.head = nn.Linear(hidden, 1)
         self.flat_fallback = ValueNet(self.flat_dim, hidden=hidden)
+        self.truth_head = nn.Linear(GLOBAL_TRUTH_DIM, 1, bias=False)
+        nn.init.zeros_(self.truth_head.weight)
 
     def forward(
         self,
@@ -2256,6 +2607,14 @@ class CriticNet(nn.Module):
         else:
             pooled = x.mean(dim=1)
         out = self.head(self.trunk(pooled)).reshape(-1)
+        if features is not None and int(features.shape[-1]) >= GLOBAL_TRUTH_DIM:
+            tail = features[..., -GLOBAL_TRUTH_DIM:]
+            if tail.dim() == 1:
+                tail = tail.unsqueeze(0)
+            extra = self.truth_head(tail).reshape(-1)
+            if extra.numel() != out.numel():
+                extra = extra[:1].expand_as(out)
+            out = out + extra
         return out.reshape(()) if single_agent_set else out
 
 
@@ -2280,6 +2639,8 @@ ALTITUDE_SCALE = 20000.0
 RANGE_SCALE = 1e5
 AIR_SPEED_SCALE = 400.0
 MISSILE_SPEED_SCALE = 800.0
+POSE_OFFSET_SCALE = 20000.0
+POSE_VELOCITY_SCALE = 400.0
 
 OWN_DIM = 11
 TRACK_DIM = 13
@@ -2313,8 +2674,13 @@ def history_dim() -> int:
     return step_dim() * 2 + 1
 
 
+DANGER_CONTEXT_DIM = 3
+DANGER_SCALAR_DIM = 2 + 3 + 1 + DANGER_CONTEXT_DIM
+GLOBAL_TRUTH_DIM = 4
+
+
 def danger_feature_dim() -> int:
-    return step_dim() + 2 + 3 + 1
+    return step_dim() + 2 + 3 + 1 + DANGER_CONTEXT_DIM
 
 
 def macro_feature_dim(grid_size: int) -> int:
@@ -2322,7 +2688,8 @@ def macro_feature_dim(grid_size: int) -> int:
 
 
 def micro_feature_dim() -> int:
-    return step_dim() + 3 + 1 + 6 + 8 + 1 + 1
+    """自機、境界までの残り距離、危険度、command、target_pose の有無。"""
+    return OWN_DIM + FENCE_DIM + 1 + 6 + TARGET_ENEMY_DIM + 1 + NUM_WEAPONS + 1
 
 
 def critic_aircraft_dim() -> int:
@@ -2330,7 +2697,7 @@ def critic_aircraft_dim() -> int:
 
 
 def critic_feature_dim() -> int:
-    return critic_aircraft_dim() * 2 + 1
+    return critic_aircraft_dim() * 2 + 1 + GLOBAL_TRUTH_DIM
 
 
 def encode_history(history: ObservationHistory) -> np.ndarray:
@@ -2343,12 +2710,11 @@ def encode_history(history: ObservationHistory) -> np.ndarray:
     return _cat((latest, previous, dt), history_dim())
 
 
-def encode_step(step: StepObservation) -> np.ndarray:
-    own = step.ownship
+def _own_vector(own: OwnshipState) -> np.ndarray:
     heading, flight_path = _motion_direction(own.velocity, own.forward)
     flight_sin, flight_cos = _sincos(flight_path)
     initial = max(own.initial_missiles, 1)
-    own_vec = np.array(
+    return np.array(
         [
             own.altitude / ALTITUDE_SCALE,
             heading[0],
@@ -2364,6 +2730,44 @@ def encode_step(step: StepObservation) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def _boundary_margin(step: StepObservation) -> np.ndarray:
+    """自機から防衛ラインと場外境界までの残り距離。正が内側、負が越えている。"""
+    position = np.asarray(step.ownship.position, dtype=np.float64)
+    forward = np.asarray(step.team_forward, dtype=np.float64)
+    horizontal = float(np.hypot(forward[0], forward[1]))
+    if horizontal < 1e-6:
+        ahead = np.array([0.0, 1.0], dtype=np.float64)
+    else:
+        ahead = np.array([forward[0] / horizontal, forward[1] / horizontal], dtype=np.float64)
+    along = float(position[0] * ahead[0] + position[1] * ahead[1])
+    if step.d_line is None:
+        line_margin = 0.0
+        line_known = 0.0
+    else:
+        line_margin = (float(step.d_line) - along) / RANGE_SCALE
+        line_known = 1.0
+    if step.d_out is None:
+        out_margin = 0.0
+        out_known = 0.0
+    else:
+        out_margin = (float(step.d_out) - abs(float(position[0]))) / RANGE_SCALE
+        out_known = 1.0
+    return np.array(
+        [
+            float(np.clip(line_margin, -2.0, 2.0)),
+            line_known,
+            float(np.clip(out_margin, -2.0, 2.0)),
+            out_known,
+        ],
+        dtype=np.float64,
+    )
+
+
+def encode_step(step: StepObservation) -> np.ndarray:
+    own = step.ownship
+    own_vec = _own_vector(own)
     allies = _pad(
         step.allies,
         MAX_ALLY_AIRCRAFT,
@@ -2394,15 +2798,7 @@ def encode_step(step: StepObservation) -> np.ndarray:
         FRIEND_MISSILE_DIM,
         lambda item: _track(item, own, MISSILE_SPEED_SCALE),
     )
-    fence = np.array(
-        [
-            0.0 if step.d_line is None else step.d_line / RANGE_SCALE,
-            0.0 if step.d_line is None else 1.0,
-            0.0 if step.d_out is None else step.d_out / RANGE_SCALE,
-            0.0 if step.d_out is None else 1.0,
-        ],
-        dtype=np.float64,
-    )
+    fence = _boundary_margin(step)
     return _cat(
         (own_vec, allies, enemies, escorts, missiles, friends, step.team_forward, fence),
         step_dim(),
@@ -2424,9 +2820,13 @@ def build_entity_tokens(observation: StepObservation) -> tuple[np.ndarray, np.nd
     rows = [("ownship", own.entity_id, own.position, own.velocity)]
     for ally in observation.allies:
         rows.append(("ally", ally.entity_id, ally.position, ally.velocity))
+    seen_enemies = set()
     for enemy in observation.enemies:
         rows.append(("enemy", enemy.entity_id, enemy.position, enemy.velocity))
+        seen_enemies.add(enemy.entity_id)
     for escort in observation.enemy_escorts:
+        if escort.entity_id in seen_enemies:
+            continue
         rows.append(("enemy", escort.entity_id, escort.position, escort.velocity))
     for missile in observation.enemy_missiles:
         rows.append(("enemy_missile", missile.entity_id, missile.position, missile.velocity))
@@ -2439,18 +2839,44 @@ def build_entity_tokens(observation: StepObservation) -> tuple[np.ndarray, np.nd
     return tokens, mask
 
 
+def _los_collision_factor(observation: StepObservation) -> float:
+    """最小の LOS レート。0 に近いほど衝突コースで、特徴量は 1 に近い。"""
+    missiles = observation.enemy_missiles
+    if not missiles:
+        return 0.0
+    smallest = min(float(np.linalg.norm(missile.direction_rate)) for missile in missiles)
+    return float(np.exp(-smallest / 0.05))
+
+
+def _danger_context(observation: StepObservation | None, prediction: StatePrediction) -> np.ndarray:
+    """自機エネルギー、敵側との比、MWS の衝突コース度。"""
+    if observation is None:
+        return np.zeros(DANGER_CONTEXT_DIM, dtype=np.float64)
+    own = observation.ownship
+    own_energy = max(0.0, specific_energy(own.position, own.velocity, own.altitude))
+    enemy = max(0.0, float(prediction.enemy_energy_total))
+    missile = max(0.0, float(prediction.enemy_missile_energy_total))
+    relative = own_energy / (own_energy + enemy + missile + 1.0)
+    return np.array(
+        [own_energy / ENERGY_SCALE, relative, _los_collision_factor(observation)],
+        dtype=np.float64,
+    )
+
+
 def danger_scalars(
     prediction: StatePrediction,
     threat: ThreatOutput,
     aggressiveness: float,
+    observation: StepObservation | None = None,
 ) -> np.ndarray:
     return _cat(
         (
             _threat_summary(threat),
             _prediction_summary(prediction),
             np.array([min(max(aggressiveness, -1.0), 1.0)], dtype=np.float64),
+            _danger_context(observation, prediction),
         ),
-        2 + 3 + 1,
+        DANGER_SCALAR_DIM,
     )
 
 
@@ -2499,6 +2925,7 @@ def danger_features(
             _threat_summary(threat),
             _prediction_summary(prediction),
             np.array([min(max(aggressiveness, -1.0), 1.0)], dtype=np.float64),
+            _danger_context(history.latest, prediction),
         ),
         danger_feature_dim(),
     )
@@ -2537,28 +2964,81 @@ def macro_features(
     )
 
 
+def _into_team_frame(vector: np.ndarray, team_forward: np.ndarray) -> np.ndarray:
+    """水平成分を、陣営の前進方向が +北、その右が +東になる軸へ回す。"""
+    vec = np.asarray(vector, dtype=np.float64).copy()
+    forward = np.asarray(team_forward, dtype=np.float64)
+    horizontal = float(np.hypot(forward[0], forward[1]))
+    if horizontal < 1e-6 or vec.shape[0] < 2:
+        return vec
+    north, east = float(forward[0] / horizontal), float(forward[1] / horizontal)
+    along = vec[0] * north + vec[1] * east
+    side = vec[0] * (-east) + vec[1] * north
+    vec[0] = along
+    vec[1] = side
+    return vec
+
+
+def _heading_in_team(sin_east: float, cos_north: float, team_forward: np.ndarray) -> tuple[float, float]:
+    framed = _into_team_frame(np.array([cos_north, sin_east, 0.0], dtype=np.float64), team_forward)
+    return float(framed[1]), float(framed[0])
+
+
 def micro_features(
     observation: StepObservation,
     prediction: StatePrediction,
     danger: DangerOutput,
     command,
 ) -> np.ndarray:
-    pose = np.concatenate([command.target_pose[:3] / RANGE_SCALE, command.target_pose[3:6] / AIR_SPEED_SCALE])
+    del prediction
+    own = observation.ownship
+    has_pose = bool(getattr(command, "has_target_pose", True))
+    if has_pose:
+        offset = (
+            np.asarray(command.target_pose[:3], dtype=np.float64) - np.asarray(own.position, dtype=np.float64)
+        ) / POSE_OFFSET_SCALE
+        velocity = np.asarray(command.target_pose[3:6], dtype=np.float64) / POSE_VELOCITY_SCALE
+        pose = np.concatenate([np.clip(offset, -1.0, 1.0), np.clip(velocity, -1.0, 1.0)])
+    else:
+        pose = np.zeros(6, dtype=np.float64)
+    team = observation.team_forward
+    pose[:3] = _into_team_frame(pose[:3], team)
+    pose[3:6] = _into_team_frame(pose[3:6], team)
+    enemy = np.asarray(command.target_enemy, dtype=np.float64).copy()
+    enemy[:3] = _into_team_frame(enemy[:3], team)
+    own_vec = _own_vector(own)
+    own_vec[1], own_vec[2] = _heading_in_team(float(own_vec[1]), float(own_vec[2]), team)
     return _cat(
         (
-            encode_step(observation),
-            _prediction_summary(prediction),
-            np.array([danger.danger_index], dtype=np.float64),
+            own_vec,
+            _boundary_margin(observation),
+            np.array([float(danger.danger_index)], dtype=np.float64),
             pose,
-            command.target_enemy,
-            np.array([command.aggressiveness_scalar], dtype=np.float64),
+            enemy,
+            np.array([float(command.aggressiveness_scalar)], dtype=np.float64),
             command.weapon_permit,
+            np.array([1.0 if has_pose else 0.0], dtype=np.float64),
         ),
         micro_feature_dim(),
     )
 
 
-def critic_features(histories, predictions, threats, weapon_counts) -> np.ndarray:
+def global_truth_features(truth: dict | None) -> np.ndarray:
+    """訓練時だけの俯瞰量。戦闘中はゼロで、部分観測のまま評価できる。"""
+    if not truth:
+        return np.zeros(GLOBAL_TRUTH_DIM, dtype=np.float64)
+    return np.array(
+        [
+            float(truth.get("seen_enemies", 0.0)) / 8.0,
+            float(truth.get("missed_enemies", 0.0)) / 8.0,
+            float(truth.get("stealth_allies", 0.0)) / 4.0,
+            1.0,
+        ],
+        dtype=np.float64,
+    )
+
+
+def critic_features(histories, predictions, threats, weapon_counts, truth: dict | None = None) -> np.ndarray:
     rows = []
     for history, prediction, threat, weapons in zip(histories, predictions, threats, weapon_counts):
         ratios = np.zeros(MAX_ENEMY_AIRCRAFT, dtype=np.float64)
@@ -2587,7 +3067,10 @@ def critic_features(histories, predictions, threats, weapon_counts) -> np.ndarra
         mean = stacked.mean(axis=0)
         maximum = stacked.max(axis=0)
         used = len(rows)
-    return _cat((mean, maximum, np.array([used / 4.0], dtype=np.float64)), critic_feature_dim())
+    return _cat(
+        (mean, maximum, np.array([used / 4.0], dtype=np.float64), global_truth_features(truth)),
+        critic_feature_dim(),
+    )
 
 
 def _track(entity, ownship: OwnshipState, speed_scale: float) -> np.ndarray:
@@ -2735,8 +3218,6 @@ def _cat(parts, expected: int) -> np.ndarray:
 import numpy as np
 
 
-POSE_OFFSET_SCALE = 20000.0
-POSE_VELOCITY_SCALE = 400.0
 PREDICTION_OFFSET_SCALE = 50000.0
 AIR_SPEED_DECODE = 400.0
 MISSILE_SPEED_DECODE = 800.0
@@ -2759,41 +3240,56 @@ def decode_macro(raw: np.ndarray, source_id: str, own_position: np.ndarray, stag
     ])
     enemy = np.asarray(raw[6:14], dtype=np.float64).copy()
     enemy[:3] = _unit_or_zero(enemy[:3])
-    enemy[3:7] = np.clip(enemy[3:7], 0.0, 1.0)
+    enemy[3:7] = _unit_from_tanh(enemy[3:7])
     enemy[7] = clip(float(enemy[7]), -1.0, 1.0)
     aggressiveness = clip(float(raw[14]), -1.0, 1.0)
-    permit = np.clip(raw[15:15 + NUM_WEAPONS], 0.0, 1.0)
+    logits = np.asarray(raw[MACRO_PERMIT_INDEX:MACRO_PERMIT_INDEX + NUM_WEAPONS], dtype=np.float64)
+    permit = (logits > 0.0).astype(np.float64)
     if float(np.sum(permit)) > 1.0:
         one_hot = np.zeros_like(permit)
-        one_hot[int(np.argmax(raw[15:15 + NUM_WEAPONS]))] = 1.0
+        one_hot[int(np.argmax(logits))] = 1.0
         permit = one_hot
-    values = np.asarray(raw[15 + NUM_WEAPONS:], dtype=np.float64).copy()
-    values[COMM_COVER] = clip(float(values[COMM_COVER]), 0.0, 1.0)
-    values[COMM_SALVO] = clip(float(values[COMM_SALVO]), 0.0, 1.0)
-    values[COMM_TARGET_SLOT] = clip(float(values[COMM_TARGET_SLOT]), 0.0, 1.0)
+    values = np.asarray(raw[MACRO_PERMIT_INDEX + NUM_WEAPONS:], dtype=np.float64).copy()
+    for index in (COMM_COVER, COMM_SALVO, COMM_TARGET_SLOT, COMM_CONFIDENCE):
+        values[index] = float(_unit_from_tanh(values[index]))
     values[COMM_AGGRESSIVENESS] = clip(float(values[COMM_AGGRESSIVENESS]), -1.0, 1.0)
     values[4:7] = np.clip(values[4:7], -1.0, 1.0)
-    values[COMM_CONFIDENCE] = clip(float(values[COMM_CONFIDENCE]), 0.0, 1.0)
     if stage <= 1:
-        values[COMM_COVER] = 1.0 if values[COMM_COVER] >= 0.5 else 0.0
-        values[COMM_SALVO] = 1.0 if values[COMM_SALVO] >= 0.5 else 0.0
+        values[COMM_COVER] = 1.0 if values[COMM_COVER] > 0.5 else 0.0
+        values[COMM_SALVO] = 1.0 if values[COMM_SALVO] > 0.5 else 0.0
     return MacroOutput(
         CommunicationVector(source_id, values),
         CommandVector(pose, enemy, aggressiveness, permit),
     )
 
 
+def _tanh_unit(value) -> np.ndarray:
+    """[0, 1] を tanh の値域 [-1, 1] に写す。"""
+    return np.clip(np.asarray(value, dtype=np.float64), 0.0, 1.0) * 2.0 - 1.0
+
+
+def _unit_from_tanh(value) -> np.ndarray:
+    """tanh 出力を [0, 1] に戻す。0 は 0.5 になり、負側を切り捨てない。"""
+    clipped = np.clip(np.asarray(value, dtype=np.float64), -1.0, 1.0)
+    return np.clip(0.5 * (clipped + 1.0), 0.0, 1.0)
+
+
 def encode_macro_target(output: MacroOutput, own_position: np.ndarray) -> np.ndarray:
     pose = output.command.target_pose
     offset = (pose[:3] - np.asarray(own_position, dtype=np.float64)) / POSE_OFFSET_SCALE
     velocity = pose[3:6] / POSE_VELOCITY_SCALE
+    enemy = np.asarray(output.command.target_enemy, dtype=np.float64).copy()
+    enemy[3:7] = _tanh_unit(enemy[3:7])
+    values = np.asarray(output.communication.values, dtype=np.float64).copy()
+    for index in (COMM_COVER, COMM_SALVO, COMM_TARGET_SLOT, COMM_CONFIDENCE):
+        values[index] = float(_tanh_unit(values[index]))
     raw = np.concatenate([
         np.clip(offset, -1.0, 1.0),
         np.clip(velocity, -1.0, 1.0),
-        output.command.target_enemy,
+        enemy,
         np.array([output.command.aggressiveness_scalar], dtype=np.float64),
-        output.command.weapon_permit,
-        output.communication.values,
+        np.asarray(output.command.weapon_permit, dtype=np.float64),
+        values,
     ])
     return raw.astype(np.float64)
 
@@ -2834,6 +3330,35 @@ def encode_micro_target(action: MicroAction) -> np.ndarray:
         ],
         dtype=np.float64,
     )
+
+
+def _imitation_bce(pred: torch.Tensor, label: torch.Tensor) -> torch.Tensor:
+    weight = pred.new_full((), float(FIRE_POS_WEIGHT))
+    return torch.nn.functional.binary_cross_entropy_with_logits(pred, label, pos_weight=weight)
+
+
+def macro_imitation_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """連続チャネルは二乗誤差、射撃許可はロジットの BCE。"""
+    if pred.dim() == 1:
+        pred = pred.unsqueeze(0)
+        target = target.unsqueeze(0)
+    permit = slice(MACRO_PERMIT_INDEX, MACRO_PERMIT_INDEX + NUM_WEAPONS)
+    mask = torch.ones(pred.shape[-1], dtype=torch.bool, device=pred.device)
+    mask[permit] = False
+    mse = torch.mean((pred[..., mask] - target[..., mask]) ** 2)
+    label = target[..., permit].clamp(0.0, 1.0)
+    return mse + _imitation_bce(pred[..., permit], label)
+
+
+def micro_imitation_loss(pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """fromDirAndVel が使う加速度・方向だけを回帰し、発射は Bernoulli の BCE。"""
+    if pred.dim() == 1:
+        pred = pred.unsqueeze(0)
+        target = target.unsqueeze(0)
+    flight = list(MICRO_FLIGHT_INDICES)
+    mse = torch.mean((pred[..., flight] - target[..., flight]) ** 2)
+    label = (target[..., MICRO_LAUNCH_INDEX] > 0).to(dtype=pred.dtype)
+    return mse + _imitation_bce(pred[..., MICRO_LAUNCH_INDEX], label)
 
 
 def decode_prediction(
@@ -2949,11 +3474,13 @@ class LearnedStatePredictor(_LearnedComponent, StatePredictor):
         self.config = config or RuleBasedConfig()
         self.net = EntityResidualNet(history_dim(), LOCAL_DIM)
 
-    def predict(self, history):
+    def predict(self, history, command=None):
         latest = history.latest
+        horizon = self.config.prediction_horizon_s
         placeholders = _prediction_placeholders(latest)
         if not placeholders:
-            return StatePrediction(self.config.prediction_horizon_s, (), 0.0, 0.0, 0.0)
+            empty = StatePrediction(horizon, (), 0.0, 0.0, 0.0)
+            return _condition_prediction(empty, latest, command, horizon)
         local = np.stack([
             entity_local(kind, position, velocity, latest.ownship)
             for kind, _entity_id, position, velocity in placeholders
@@ -2962,14 +3489,15 @@ class LearnedStatePredictor(_LearnedComponent, StatePredictor):
             raw = _numpy(self.net(_tensor(encode_history(history)), _tensor(local)))
         kinds = tuple(item[0] for item in placeholders)
         ids = tuple(item[1] for item in placeholders)
-        return decode_prediction(
+        prediction = decode_prediction(
             raw,
             kinds,
             ids,
             latest.ownship.position,
             latest.ownship.altitude,
-            self.config.prediction_horizon_s,
+            horizon,
         )
+        return _condition_prediction(prediction, latest, command, horizon)
 
 
 class LearnedDangerIndexModel(_LearnedComponent, DangerIndexModel):
@@ -2978,11 +3506,11 @@ class LearnedDangerIndexModel(_LearnedComponent, DangerIndexModel):
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
         super().__init__(np.asarray(self.config.aggressiveness_grid, dtype=np.float64))
-        self.net = DangerNet(LOCAL_DIM, scalar_dim=6, flat_dim=danger_feature_dim())
+        self.net = DangerNet(LOCAL_DIM, scalar_dim=DANGER_SCALAR_DIM, flat_dim=danger_feature_dim())
 
     def evaluate(self, observation, prediction, threat, aggressiveness_scalar: float) -> DangerOutput:
         tokens, mask = build_entity_tokens(observation)
-        scalars = danger_scalars(prediction, threat, aggressiveness_scalar)
+        scalars = danger_scalars(prediction, threat, aggressiveness_scalar, observation)
         flat = danger_features(_history_of(observation), prediction, threat, aggressiveness_scalar)
         with torch.no_grad():
             raw = _numpy(
@@ -3008,7 +3536,7 @@ class LearnedDangerIndexModel(_LearnedComponent, DangerIndexModel):
             return ()
         tokens, mask = build_entity_tokens(observation)
         scalar_rows = np.stack([
-            danger_scalars(prediction, threat, float(value)) for value in chosen
+            danger_scalars(prediction, threat, float(value), observation) for value in chosen
         ])
         flat_rows = np.stack([
             danger_features(_history_of(observation), prediction, threat, float(value))
@@ -3029,12 +3557,21 @@ class LearnedDangerIndexModel(_LearnedComponent, DangerIndexModel):
         )
 
 
+def _protocol_stage_from_env() -> int:
+    """段階 1 は離散スナップ。MYAGENT_PROTOCOL_STAGE>=2 で連続値をそのまま出す。"""
+    raw = os.environ.get("MYAGENT_PROTOCOL_STAGE", "1")
+    try:
+        return 2 if int(raw) >= 2 else 1
+    except ValueError:
+        return 1
+
+
 class LearnedMacroAgent(_LearnedComponent, MacroAgent):
     """戦術 command と通信をネットが直接出す。"""
 
     def __init__(self, config: RuleBasedConfig | None = None):
         self.config = config or RuleBasedConfig()
-        self.protocol_stage = 1
+        self.protocol_stage = _protocol_stage_from_env()
         grid = len(self.config.aggressiveness_grid)
         self.net = MacroNet(macro_feature_dim(grid), MACRO_OUTPUT_DIM, COMM_DIM, entity_token_dim=LOCAL_DIM)
         self._intent = "ADVANCE"
@@ -3085,18 +3622,9 @@ class LearnedMicroAgent(_LearnedComponent, MicroAgent):
 
     def act(self, observation, prediction, danger, command):
         features = micro_features(observation, prediction, danger, command)
-        # パイプラインが history を渡さない契約なので、呼び出し側が set_history した場合のみ時系列を使う
-        history_seq = None
-        if self._history is not None:
-            history_seq = encode_history_sequence(self._history)
         with torch.no_grad():
-            if history_seq is not None and history_seq.size:
-                raw = _numpy(self.net(_tensor(features), _tensor(history_seq)))
-            else:
-                # 単ステップでも step 自体を長さ 1 の系列にする
-                history_seq = encode_step(observation).reshape(1, -1)
-                raw = _numpy(self.net(_tensor(features), _tensor(history_seq)))
-        target_id = observation.enemies[0].entity_id if observation.enemies else ""
+            raw = _numpy(self.net(_tensor(features)))
+        target_id = match_command_target(observation, command.target_enemy)
         return decode_micro(raw, command.weapon_permit, target_id)
 
     def set_history(self, history: ObservationHistory | None) -> None:
@@ -3125,10 +3653,10 @@ class LearnedCentralizedCritic(_LearnedComponent, CentralizedCritic):
         self.config = config or RuleBasedConfig()
         self.net = CriticNet(critic_aircraft_dim())
 
-    def evaluate(self, histories, predictions, threats, weapon_counts) -> float:
+    def evaluate(self, histories, predictions, threats, weapon_counts, truth=None) -> float:
         with torch.no_grad():
             rows, mask = critic_agent_rows(histories, predictions, threats, weapon_counts)
-            flat = critic_features(histories, predictions, threats, weapon_counts)
+            flat = critic_features(histories, predictions, threats, weapon_counts, truth)
             value = self.net(
                 features=_tensor(flat),
                 agent_rows=_tensor(rows) if rows.size else None,
@@ -3170,7 +3698,7 @@ class LearnedSubstitute:
 
     def load_state_dict(self, blob: dict) -> None:
         for name in ("predictor", "danger_model", "macro", "micro", "critic"):
-            getattr(self, name).load_state_dict(blob[name])
+            _load_matching_state(getattr(self, name).net, blob.get(name))
 
     def save(self, path: str) -> None:
         torch.save(self.state_dict(), path)
@@ -3218,6 +3746,21 @@ def _intent_label(history, threat, aggressiveness: float) -> str:
     if aggressiveness <= -0.25:
         return "EVADE" if threat.threat_index >= 0.45 else "WITHDRAW"
     return "APPROACH"
+
+
+def _load_matching_state(module, blob) -> None:
+    """形が一致する重みだけ載せる。ミクロ入力を変えても危険度のチェックポイントは残る。"""
+    if not isinstance(blob, dict):
+        return
+    current = module.state_dict()
+    filtered = {}
+    for key, value in blob.items():
+        if key not in current:
+            continue
+        if tuple(getattr(value, "shape", ())) != tuple(current[key].shape):
+            continue
+        filtered[key] = value
+    module.load_state_dict(filtered, strict=False)
 
 
 def _torch_load(path: str):
@@ -3360,7 +3903,11 @@ class TacticalPipeline:
         self._feedback = feedback_out
         return result
 
-    def centralized_value(self, steps: tuple[PipelineStep, ...] | list[PipelineStep]) -> float:
+    def centralized_value(
+        self,
+        steps: tuple[PipelineStep, ...] | list[PipelineStep],
+        truth: dict | None = None,
+    ) -> float:
         """訓練用クリティック。戦闘中の step からは呼ばない。"""
         steps = tuple(steps)
         value = self.critic.evaluate(
@@ -3368,6 +3915,7 @@ class TacticalPipeline:
             tuple(step.prediction for step in steps),
             tuple(step.threat for step in steps),
             tuple(step.weapon_count for step in steps),
+            truth,
         )
         if not np.isfinite(value):
             raise RuntimeError("セントラルクリティックの出力が有限でありません")
@@ -3395,6 +3943,17 @@ def build_rule_based_pipeline(config: RuleBasedConfig | None = None) -> Tactical
     return build_pipeline(config)
 
 
+def config_for_doctrine(name: str, base: RuleBasedConfig | None = None) -> RuleBasedConfig:
+    """名前付きドクトリンの閾値と編隊パラメータを載せた設定。未知なら従来設定のまま。"""
+    base = base or RuleBasedConfig()
+    from Agents.MyAgent.doctrines import config_overrides
+
+    overrides = config_overrides(name)
+    if not overrides:
+        return base
+    return replace(base, **overrides)
+
+
 # --- learned/__init__.py ---
 
 """ルールベースの代わりに差し替える学習クラス。
@@ -3404,7 +3963,7 @@ def build_rule_based_pipeline(config: RuleBasedConfig | None = None) -> Tactical
 
     pipeline = build_learned_pipeline()
 
-重みがゼロの決定的実行は、ルールベースと同じ出力になる。
+マクロとミクロはルールへ線形混合しない。戦闘でも訓練でも学習ネットの出力をそのまま使う。
 """
 
 
@@ -3418,6 +3977,96 @@ __all__ = [
     "LearnedSubstitute",
     "build_learned_pipeline",
 ]
+
+
+# 戦闘の step が実際に呼ぶ学習枠。集中クリティックは訓練用で、ここには含めない。
+ACTION_LEARNED_MODULES = ("predictor", "danger_model", "macro", "micro")
+
+
+def parse_learned_module_list(raw: str) -> frozenset[str]:
+    allowed = set(ACTION_LEARNED_MODULES)
+    return frozenset(part.strip() for part in str(raw).split(",") if part.strip() in allowed)
+
+
+DEFAULT_LEARNED_MODULES = frozenset(("danger_model",))
+
+
+def resolve_learned_spec(
+    team: str,
+    configured_checkpoint: str,
+    use_learned: bool,
+    configured_modules: frozenset[str] | None = None,
+) -> tuple[frozenset[str], str] | None:
+    """この機が載せる学習枠とチェックポイント。None なら全部ルールベース。
+
+    チーム別の環境変数があればそちらを優先する。同じプロセスで
+    Red と Blue に別の差し替えを載せるため。
+    """
+    team_key = str(team or "").strip().upper()
+    side = f"MYAGENT_{team_key}_" if team_key in ("RED", "BLUE") else ""
+    if side and os.environ.get(side + "FORCE_RULE"):
+        return None
+    side_selected = bool(side) and (
+        side + "LEARNED_MODULES" in os.environ or side + "CHECKPOINT" in os.environ
+    )
+    if not side_selected and os.environ.get("MYAGENT_FORCE_RULE"):
+        return None
+    # None は未指定（危険度だけ）。空集合は明示的に全枠ルール。
+    fallback_modules = DEFAULT_LEARNED_MODULES if configured_modules is None else configured_modules
+    if side_selected:
+        if side + "LEARNED_MODULES" in os.environ:
+            names = parse_learned_module_list(os.environ.get(side + "LEARNED_MODULES", ""))
+        else:
+            # チーム別チェックポイントだけ指定された場合も、全枠ではなく危険度のみ。
+            names = frozenset(fallback_modules)
+        if side + "CHECKPOINT" in os.environ:
+            checkpoint = os.environ.get(side + "CHECKPOINT", "")
+        else:
+            checkpoint = os.environ.get("MYAGENT_CHECKPOINT") or configured_checkpoint
+        if not names or not checkpoint:
+            return None
+        return names, checkpoint
+    if not use_learned:
+        return None
+    if "MYAGENT_LEARNED_MODULES" in os.environ:
+        names = parse_learned_module_list(os.environ.get("MYAGENT_LEARNED_MODULES", ""))
+        if not names:
+            return None
+    else:
+        # configured_modules が None のときだけ危険度枠。空集合は全枠ルール。
+        names = frozenset(fallback_modules)
+    checkpoint = os.environ.get("MYAGENT_CHECKPOINT") or configured_checkpoint
+    if not names or not checkpoint:
+        return None
+    return names, checkpoint
+
+
+
+def build_selective_learned_pipeline(config: RuleBasedConfig, names: frozenset[str], checkpoint: str):
+    """names に入った枠だけチェックポイントの学習実装にし、残りはルールベースにする。
+
+    記録時と戦闘時で方策を変えない。学習枠はルールとの線形補間をせず、そのネットだけを使う。
+    """
+    substitute = LearnedSubstitute(config)
+    if checkpoint:
+        try:
+            substitute.load(checkpoint)
+        except Exception:
+            pass
+    substitute.eval()
+    rule_builders = {
+        "predictor": RuleBasedStatePredictor,
+        "danger_model": RuleBasedDangerIndexModel,
+        "macro": RuleBasedMacroAgent,
+        "micro": RuleBasedMicroAgent,
+    }
+    selected = {}
+    for name, rule_builder in rule_builders.items():
+        if name in names:
+            selected[name] = getattr(substitute, name)
+        else:
+            selected[name] = rule_builder(config)
+    return build_pipeline(config, **selected), dict(substitute.policy_std or {})
 
 
 def build_learned_pipeline(config: RuleBasedConfig | None = None, substitute: LearnedSubstitute | None = None, **overrides):
@@ -3450,6 +4099,35 @@ def build_learned_pipeline(config: RuleBasedConfig | None = None, substitute: Le
 
 
 _TRACE_LAST_TIME = None
+_TRACE_MAX_BYTES = 8 * 1024 * 1024
+
+
+def _coerce_seconds(value) -> float | None:
+    """Time 型を float() すると 0 になることがあるので、数値と文字列の両方を見る。"""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        number = None
+        for name in ("total_seconds", "to_seconds", "seconds", "getSeconds"):
+            method = getattr(value, name, None)
+            if not callable(method):
+                continue
+            try:
+                number = float(method())
+                break
+            except Exception:
+                number = None
+        if number is None:
+            text = str(value).strip().replace("[s]", "").replace("s", "")
+            try:
+                number = float(text.split()[0])
+            except (TypeError, ValueError, IndexError):
+                return None
+    if number != number or abs(number) == float("inf"):
+        return None
+    return number
 
 
 def _track_id(track, fallback: str) -> str:
@@ -3513,6 +4191,16 @@ class HierarchicalRuleAgent(SingleAssetAgent):
         self._tracks = {}
         self._pending = None
         self._launch_pending = False
+        self._sim_seconds = 0.0
+        self._sim_started = False
+        self._reward_command = None
+        # initialize 時点では team が空のことがある。validate で再解決し、
+        # MYAGENT_{TEAM}_LEARNED_MODULES を拾って explore 用の .net を載せる。
+        try:
+            self._rule_config = self._read_config()
+            self._pipeline = self._build_runtime_pipeline()
+        except Exception:
+            pass
         self._pipeline.reset()
         try:
             if float(self.manager.getTime()) < 1.0:
@@ -3541,10 +4229,13 @@ class HierarchicalRuleAgent(SingleAssetAgent):
         observation = self._observe()
         self._history.append(observation)
         team = str(self.getTeam())
+        COMM_BUS.begin_step(observation.time)
         comms = COMM_BUS.read(team, observation.ownship.entity_id)
         history = ObservationHistory(tuple(self._history))
         result = self._pipeline.step(history, comms)
         result, train_events = self._explore_for_training(history, result)
+        self._apply_opening_aggressiveness(observation, result, train_events)
+        self._commit_feedback(observation, result)
         COMM_BUS.publish(team, result.macro.communication)
         self._pending = result
         self._launch_pending = bool(result.action.launch)
@@ -3587,31 +4278,96 @@ class HierarchicalRuleAgent(SingleAssetAgent):
         self._record_training = bool(self._number("recordTraining", False)) or bool(
             os.environ.get("MYAGENT_RECORD", "")
         )
+        team_key = self._runtime_team().strip().upper()
+        team_checkpoint = ""
+        team_force_rule = False
+        if team_key in ("RED", "BLUE"):
+            team_checkpoint = str(os.environ.get(f"MYAGENT_{team_key}_CHECKPOINT", "") or "")
+            team_force_rule = bool(os.environ.get(f"MYAGENT_{team_key}_FORCE_RULE", ""))
         self._learned_checkpoint = str(
-            os.environ.get("MYAGENT_CHECKPOINT")
+            team_checkpoint
+            or os.environ.get("MYAGENT_CHECKPOINT")
             or self._number("learnedCheckpoint", "")
             or ""
         )
-        force_rule = bool(os.environ.get("MYAGENT_FORCE_RULE", ""))
+        force_rule = bool(os.environ.get("MYAGENT_FORCE_RULE", "")) or team_force_rule
         self._use_learned = (not force_rule) and (
             bool(self._number("useLearnedPipeline", False)) or bool(self._learned_checkpoint)
         )
+        raw_modules = str(self._number("learnedModules", "") or "").strip()
+        if raw_modules.lower() in {"none", "rule"}:
+            # 入力幅を変えた危険度ネットは、再学習するまで載せない。
+            self._learned_modules = frozenset()
+        else:
+            configured_modules = parse_learned_module_list(raw_modules)
+            self._learned_modules = configured_modules or frozenset(DEFAULT_LEARNED_MODULES)
+        doctrine = self._configured_doctrine()
+        if doctrine:
+            config = config_for_doctrine(doctrine, config)
+            if not config.doctrine:
+                print(f"MyAgent unknown doctrine={doctrine}", flush=True)
         return config
 
+    def _configured_doctrine(self) -> str:
+        """チーム別の環境変数、共通の環境変数、モデル設定の順でドクトリン名を読む。"""
+        team = self._runtime_team().strip().upper()
+        keys = []
+        if team:
+            keys.append(f"MYAGENT_{team}_DOCTRINE")
+        keys.append("MYAGENT_DOCTRINE")
+        for key in keys:
+            value = str(os.environ.get(key, "") or "").strip()
+            if value:
+                return value
+        try:
+            raw = self.modelConfig
+            if isinstance(raw, dict):
+                return str(raw.get("doctrine", "") or "").strip()
+        except Exception:
+            return ""
+        return ""
+
+    def _runtime_team(self) -> str:
+        try:
+            team = str(self.getTeam())
+            if team:
+                return team
+        except Exception:
+            pass
+        try:
+            full = str(self.parent.getFullName())
+        except Exception:
+            full = ""
+        if full.startswith("Red"):
+            return "Red"
+        if full.startswith("Blue"):
+            return "Blue"
+        return ""
+
     def _build_runtime_pipeline(self):
-        """通常はルール。チェックポイントがあれば学習パイプラインを載せる。"""
-        if not getattr(self, "_use_learned", False):
+        """通常はルール。チェックポイントがあれば学習パイプラインを載せる。
+
+        MYAGENT_RED_LEARNED_MODULES のようにチームを指定すると、その枠だけを学習済みにする。
+        """
+        spec = resolve_learned_spec(
+            self._runtime_team(),
+            configured_checkpoint=str(getattr(self, "_learned_checkpoint", "") or ""),
+            use_learned=bool(getattr(self, "_use_learned", False)),
+            configured_modules=getattr(self, "_learned_modules", None),
+        )
+        self._acting_as_rule = spec is None
+        if spec is None:
+            if os.environ.get("MYAGENT_COMPARE"):
+                print(f"MyAgent team={self._runtime_team() or '?'} learned=rule", flush=True)
             return build_rule_based_pipeline(self._rule_config)
-        substitute = LearnedSubstitute(self._rule_config)
-        path = getattr(self, "_learned_checkpoint", "")
-        if path:
-            try:
-                substitute.load(path)
-            except Exception:
-                pass
-        self._policy_std = getattr(substitute, "policy_std", None)
-        substitute.eval()
-        return build_learned_pipeline(config=self._rule_config, substitute=substitute)
+        names, checkpoint = spec
+        pipeline, self._policy_std = build_selective_learned_pipeline(self._rule_config, names, checkpoint)
+        if os.environ.get("MYAGENT_COMPARE"):
+            print(
+                f"MyAgent team={self._runtime_team() or '?'} learned={','.join(sorted(names))}",
+                flush=True,
+            )
+        return pipeline
 
     def _mark_training_dead(self) -> None:
         if not getattr(self, "_record_training", False):
@@ -3622,6 +4378,34 @@ class HierarchicalRuleAgent(SingleAssetAgent):
             try_mark_dead(str(self.parent.getFullName()))
         except Exception:
             return
+
+    def _apply_opening_aggressiveness(self, observation, result, train_events) -> None:
+        """戦術シナリオの開始直後だけ、指定した agressiveness で飛ばす。"""
+        try:
+            from Agents.MyAgent.training.tactical_init import opening_aggressiveness
+        except Exception:
+            return
+        value = opening_aggressiveness(float(observation.time), observation.ownship.team)
+        if value is None:
+            return
+        result.macro.command.aggressiveness_scalar = value
+        values = result.macro.communication.values
+        if len(values) > 3:
+            values[3] = value
+        try:
+            result.danger = self._pipeline.danger_model.evaluate(
+                observation,
+                result.prediction,
+                result.threat,
+                value,
+            )
+            result.action = self._pipeline.micro.act(
+                observation, result.prediction, result.danger, result.macro.command
+            )
+        except Exception:
+            return
+        if isinstance(train_events, dict):
+            train_events["tactical_aggressiveness"] = value
 
     def _explore_for_training(self, history, result):
         if not getattr(self, "_record_training", False) or not getattr(self, "_use_learned", False):
@@ -3645,7 +4429,10 @@ class HierarchicalRuleAgent(SingleAssetAgent):
                 phase_number = number
                 break
         observation = history.latest
-        command = result.macro.command
+        command = getattr(self, "_reward_command", None)
+        self._reward_command = result.macro.command
+        if command is None:
+            return 0.0
         offset = command.target_pose[:3] - observation.ownship.position
         distance = float(np.linalg.norm(offset))
         forward = observation.ownship.forward / max(float(np.linalg.norm(observation.ownship.forward)), 1e-6)
@@ -3677,23 +4464,76 @@ class HierarchicalRuleAgent(SingleAssetAgent):
             features = attach_bc_features(history, result, result.ally_comms)
             events = dict(train_events or {})
             events.setdefault("reward", self._micro_step_reward(history, result))
+            truth_ids = events.get("truth_enemy_ids")
+            if truth_ids is not None:
+                from Agents.MyAgent.training.rewards import detection_step_reward
+
+                events["detection_reward"] = detection_step_reward(
+                    [enemy.entity_id for enemy in history.latest.enemies],
+                    truth_ids,
+                    events.get("ally_detected", ()),
+                )
             events.setdefault("team_reward", 0.0)
-            try_record_step(result, features=features, events=events)
+            doctrine = str(getattr(self._rule_config, "doctrine", "") or "")
+            events["doctrine"] = doctrine or "baseline"
+            events["intent"] = str(getattr(self._pipeline.macro, "last_intent", ""))
+            events["viewpoint"] = "tactic" if getattr(self, "_acting_as_rule", True) else "counter"
+            # ルール側は自分の出力を教師にする。相手側の学習ステップは対処の見本になる。
+            teacher = result if getattr(self, "_acting_as_rule", True) else None
+            try_record_step(result, teacher=teacher, features=features, events=events)
         except Exception:
             return
 
+    def _external_elapsed(self, step: float) -> float | None:
+        for reader in (
+            lambda: self.manager.getElapsedTime(),
+            lambda: self.manager.getTime(),
+        ):
+            try:
+                number = _coerce_seconds(reader())
+            except Exception:
+                number = None
+            if number is not None and number > 0.0:
+                return number
+        for reader in (
+            lambda: self.getStepCount(),
+            lambda: self.manager.getAgentStepCount(str(self.parent.getFullName())),
+        ):
+            try:
+                count = int(reader())
+            except Exception:
+                count = 0
+            if count > 0:
+                return count * step
+        return None
+
     def _elapsed_seconds(self, dt: float) -> float:
-        """経過秒。getTime() は Time 型で float にすると 0 になることがある。"""
-        try:
-            elapsed = float(self.manager.getElapsedTime())
-            if elapsed > 0.0 or int(self.getStepCount()) == 0:
-                return elapsed
-        except Exception:
-            pass
-        try:
-            return float(self.getStepCount()) * dt
-        except Exception:
+        """経過秒。シミュレータ時刻もステップ番号も 0 のままなら、観測回数で進める。"""
+        step = float(dt) if dt and float(dt) > 0.0 else 1.0
+        previous = float(getattr(self, "_sim_seconds", 0.0))
+        external = self._external_elapsed(step)
+        if external is not None and external > previous + 1e-4:
+            self._sim_seconds = external
+            self._sim_started = True
+            return external
+        if not getattr(self, "_sim_started", False):
+            self._sim_started = True
+            self._sim_seconds = 0.0
             return 0.0
+        self._sim_seconds = previous + step
+        return self._sim_seconds
+
+    def _commit_feedback(self, observation, result) -> None:
+        """探索や開幕上書きの後の危険度で、次ステップへ渡す feedback を揃える。"""
+        micro = getattr(getattr(self, "_pipeline", None), "micro", None)
+        if micro is None or not hasattr(micro, "build_feedback"):
+            return
+        try:
+            fresh = micro.build_feedback(observation, result.danger)
+        except Exception:
+            return
+        self._pipeline._feedback = fresh
+        result.feedback_out = fresh
 
     def _number(self, key: str, default):
         try:
@@ -3726,7 +4566,12 @@ class HierarchicalRuleAgent(SingleAssetAgent):
             path = os.path.join(os.path.dirname(__file__), "..", "decision_trace.jsonl")
             global _TRACE_LAST_TIME
             mode = "a"
-            if _TRACE_LAST_TIME is None or record["t"] < _TRACE_LAST_TIME - 0.5:
+            oversized = False
+            try:
+                oversized = os.path.exists(path) and os.path.getsize(path) > _TRACE_MAX_BYTES
+            except OSError:
+                oversized = False
+            if _TRACE_LAST_TIME is None or record["t"] < _TRACE_LAST_TIME - 0.5 or oversized:
                 mode = "w"
             _TRACE_LAST_TIME = record["t"]
             with open(path, mode, encoding="utf-8") as handle:

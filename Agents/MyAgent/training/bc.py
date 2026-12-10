@@ -20,7 +20,9 @@ from Agents.MyAgent.agent import (
     encode_history_sequence,
     entity_local,
     macro_features,
+    macro_imitation_loss,
     micro_features,
+    micro_imitation_loss,
     parse_step,
     step_dim,
 )
@@ -86,7 +88,10 @@ def attach_bc_features(history: ObservationHistory, teacher_step, ally_comms=())
         "local": local.reshape(-1),
         "danger": danger_feat,
         "danger_scalars": danger_scalars(
-            teacher_step.prediction, teacher_step.threat, teacher_step.danger.aggressiveness_scalar
+            teacher_step.prediction,
+            teacher_step.threat,
+            teacher_step.danger.aggressiveness_scalar,
+            observation,
         ),
         "entity_tokens": tokens.reshape(-1),
         "entity_mask": mask.astype(np.float64),
@@ -200,7 +205,7 @@ class BehaviorCloningTrainer:
                 )
                 target = self._f32(teacher["macro"])
                 target = target.reshape_as(macro)
-                piece = torch.mean((macro - target) ** 2)
+                piece = macro_imitation_loss(macro, target)
                 total = piece if total is None else total + piece
                 count += 1
             if "micro" in feats and "micro" in teacher:
@@ -217,7 +222,7 @@ class BehaviorCloningTrainer:
                 micro = self.substitute.micro.net(micro_feat, history_seq)
                 target = self._f32(teacher["micro"])
                 target = target.reshape_as(micro)
-                piece = torch.mean((micro - target) ** 2)
+                piece = micro_imitation_loss(micro, target)
                 total = piece if total is None else total + piece
                 count += 1
         if total is None or count == 0:

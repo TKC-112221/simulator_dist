@@ -136,11 +136,67 @@ class LearnedSubstituteTest(unittest.TestCase):
 
     def test_stage1_snaps_cover(self):
         raw = np.zeros(24)
-        raw[16] = 0.8
+        raw[16] = 0.6  # tanh 空間。(0.6 + 1) / 2 = 0.8
         stage1 = decode_macro(raw, "own", np.zeros(3), stage=1)
         stage2 = decode_macro(raw, "own", np.zeros(3), stage=2)
         self.assertEqual(float(stage1.communication.values[0]), 1.0)
         self.assertAlmostEqual(float(stage2.communication.values[0]), 0.8)
+
+    def test_permit_logit_is_not_clipped_away(self):
+        raw = np.zeros(24)
+        raw[15] = -2.0
+        blocked = decode_macro(raw, "own", np.zeros(3), stage=2)
+        self.assertEqual(float(blocked.command.weapon_permit[0]), 0.0)
+        raw[15] = 2.0
+        allowed = decode_macro(raw, "own", np.zeros(3), stage=2)
+        self.assertEqual(float(allowed.command.weapon_permit[0]), 1.0)
+
+    def test_micro_sees_relative_pose_and_fence_margin(self):
+        from Agents.MyAgent.agent import (
+            DangerOutput,
+            StatePrediction,
+            micro_feature_dim,
+            micro_features,
+            parse_step,
+        )
+        from Agents.MyAgent.architecture.test_dataflow import ownship
+
+        frame = calm_frame()
+        frame["d_line"] = 100000.0
+        frame["d_out"] = 120000.0
+        frame["ownship"] = ownship(position=[0.0, 90000.0, -10000.0])
+        observation = parse_step(frame)
+        far_frame = calm_frame()
+        far_frame["d_line"] = 100000.0
+        far_frame["d_out"] = 120000.0
+        near = encode_step(observation)
+        wide = encode_step(parse_step(far_frame))
+        self.assertLess(near[-4], wide[-4])
+        command = CommandVector(
+            np.array([1000.0, 90000.0, -10000.0, 0.0, 300.0, 0.0]),
+            np.array([0.0, 1.0, 0.0, 0.2, 0.0, 1.0, 1.0, 0.0]),
+            0.5,
+            np.array([1.0]),
+        )
+        empty = StatePrediction(1.0, (), 0.0, 0.0, 0.0)
+        features = micro_features(observation, empty, DangerOutput(0.0, 0.5), command)
+        self.assertEqual(features.shape, (micro_feature_dim(),))
+        self.assertLess(micro_feature_dim(), 64)
+        pose_x = OWN_DIM + 4 + 1
+        # team_forward は東。北への 1000m は、前進軸では 0、右（南が正）では負。
+        self.assertAlmostEqual(float(features[pose_x]), 0.0, places=5)
+        self.assertAlmostEqual(float(features[pose_x + 1]), -1000.0 / 20000.0, places=5)
+        self.assertAlmostEqual(float(features[-1]), 1.0, places=5)
+        absent = CommandVector(
+            np.array([1000.0, 90000.0, -10000.0, 0.0, 300.0, 0.0]),
+            np.array([0.0, 1.0, 0.0, 0.2, 0.0, 1.0, 1.0, 0.0]),
+            0.5,
+            np.array([1.0]),
+            has_target_pose=False,
+        )
+        masked = micro_features(observation, empty, DangerOutput(0.0, 0.5), absent)
+        self.assertAlmostEqual(float(masked[-1]), 0.0, places=5)
+        self.assertTrue(np.allclose(masked[pose_x:pose_x + 6], 0.0))
 
     def test_checkpoint_roundtrip(self):
         made = LearnedSubstitute()

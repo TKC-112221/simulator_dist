@@ -233,6 +233,43 @@ def serialize_pipeline_step(
     )
 
 
+def split_episode_by_team(episode: EpisodeRecord, sides: dict[str, dict]) -> list[EpisodeRecord]:
+    """1 試合に混ざった両陣営のステップを、陣営ごとのエピソードに分ける。
+
+    sides はチーム名から source / policy_version / viewpoint / doctrine を引く。
+    ルール側は戦術の見本、学習側は同じ試合での対処になる。
+    """
+    grouped: dict[str, list[StepRecord]] = {}
+    for step in episode.steps:
+        grouped.setdefault(str(step.team or ""), []).append(step)
+    children = []
+    for team, steps in grouped.items():
+        spec = dict(sides.get(team, {}))
+        meta = dict(episode.meta)
+        meta.update(
+            {
+                "team": team,
+                "viewpoint": str(spec.get("viewpoint", "")),
+                "doctrine": str(spec.get("doctrine", "")),
+                "opponent_doctrine": str(spec.get("opponent_doctrine", "")),
+                "formation": str(spec.get("formation", meta.get("formation", ""))),
+                "tactic": str(spec.get("tactic", meta.get("tactic", ""))),
+                "aggression": spec.get("aggression", meta.get("aggression", "")),
+            }
+        )
+        children.append(
+            EpisodeRecord(
+                episode_id=f"{episode.episode_id}-{team or 'unknown'}",
+                phase=episode.phase,
+                policy_version=str(spec.get("policy_version") or episode.policy_version or "rule-teacher"),
+                source=str(spec.get("source") or episode.source),
+                steps=list(steps),
+                meta=meta,
+            )
+        )
+    return children
+
+
 def record_dual_step(
     buffer_episode: EpisodeRecord,
     learner_step: PipelineStep,

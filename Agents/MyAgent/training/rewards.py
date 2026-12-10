@@ -55,6 +55,7 @@ class MissileDefeatInput:
     gimbal_deg: float = 60.0
     lethal_radius_m: float = 30.0
     previous_range_rate: float | None = None
+    los_rate_rad_s: float = 0.0
 
 
 def obedience_reward(distance_m: float, heading_error_rad: float, speed_error_mps: float) -> float:
@@ -115,6 +116,8 @@ def missile_defeat_flags(item: MissileDefeatInput) -> dict[str, bool | float]:
         and distance > item.lethal_radius_m
     )
     ground = item.missile_altitude <= 0.0
+    # 距離が未知の MWS でも、視線角速度が大きいときは命中コースを外している。
+    los_sliding = abs(float(item.los_rate_rad_s)) > 0.15
     return {
         "hit": hit,
         "kinematic_speed": speed_defeated,
@@ -122,6 +125,7 @@ def missile_defeat_flags(item: MissileDefeatInput) -> dict[str, bool | float]:
         "gimbal": gimbal_defeated,
         "diverging": diverging,
         "ground": ground,
+        "los_sliding": los_sliding,
         "range_rate": range_rate,
     }
 
@@ -129,7 +133,10 @@ def missile_defeat_flags(item: MissileDefeatInput) -> dict[str, bool | float]:
 def missile_neutralized(flags: dict) -> bool:
     if flags["hit"]:
         return False
-    return any(flags[name] for name in ("kinematic_speed", "kinematic_range", "gimbal", "diverging", "ground"))
+    return any(
+        flags[name]
+        for name in ("kinematic_speed", "kinematic_range", "gimbal", "diverging", "ground", "los_sliding")
+    )
 
 
 def micro_reward(phase: int, inputs: MicroRewardInputs, weights: MicroRewardWeights | None = None) -> dict[str, float]:
@@ -181,3 +188,12 @@ def micro_reward(phase: int, inputs: MicroRewardInputs, weights: MicroRewardWeig
     terms["total"] = float(sum(terms.values()))
     terms["n_t"] = float(sharpness)
     return terms
+
+
+def detection_step_reward(seen_enemy_ids, truth_enemy_ids, ally_detected=()) -> float:
+    """捕捉できていない敵は減点、探知されていない味方は加点。"""
+    seen = {str(item) for item in seen_enemy_ids}
+    truth = {str(item) for item in truth_enemy_ids}
+    missed = len(truth - seen)
+    stealth = sum(1 for flag in ally_detected if not flag)
+    return float(-0.05 * missed + 0.05 * stealth)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 from dataclasses import asdict, dataclass, field
 from typing import Iterable
@@ -46,7 +47,7 @@ FREEZE_MAP: dict[str, frozenset[str]] = {
     "p7": frozenset(),  # サブフェーズで決める
 }
 
-# 本編の既定更新回数（Learner が参照）
+# count モードの既定更新回数。progress モードでは安全上限の基準にだけ使う。
 DEFAULT_UPDATES: dict[str, int] = {
     "bc": 20,
     "p0_predictor": 30,
@@ -73,8 +74,11 @@ class CurriculumState:
     finetune_sub_index: int = 0
     bc_ready: bool = False
     require_bc_checkpoint: bool = True
-    # テストや短縮ラン用。None なら DEFAULT_UPDATES
+    # テストや count モード用。None なら DEFAULT_UPDATES
     phase_budgets: dict[str, int] | None = None
+    # progress モードが今のステージで見た指標。昇格で空に戻す。
+    progress_values: list[float] = field(default_factory=list)
+    progress_scope: str = ""
 
     def active_trainable(self) -> frozenset[str]:
         if self.phase == "p7":
@@ -128,14 +132,96 @@ def next_main_phase(phase: str) -> str | None:
     return MAIN_PHASES[index + 1]
 
 
-def advance(state: CurriculumState) -> CurriculumState:
-    """1 更新後に呼ぶ。予算を使い切ったら次位相へ。"""
+def phase_progress_cap(state: CurriculumState, override: int = 0) -> int:
+    """改善が続くステージを止めないための上限。0 は位相ごとの既定から決める。"""
+    if int(override) > 0:
+        return int(override)
+    if state.phase == "p7":
+        base = max(int(state.finetune_steps_per_phase), 1)
+    else:
+        budgets = state.phase_budgets or DEFAULT_UPDATES
+        base = max(int(budgets.get(state.phase, 20)), 1)
+    return max(base * 4, 40)
+
+
+def stage_metric(phase: str, stats: dict) -> tuple[float | None, bool]:
+    """そのステージの進み具合。(値, 大きいほど良い)。空バッチは測らない。"""
+    try:
+        samples = float(stats.get("samples", 1.0))
+    except (TypeError, ValueError):
+        samples = 0.0
+    if samples <= 0.0:
+        return None, False
+    loss_keys = {"bc": "bc_loss", "p0_predictor": "pred_loss", "p4b_danger": "danger_loss"}
+    if phase in loss_keys:
+        key = loss_keys[phase]
+        if key not in stats:
+            return None, False
+        return float(stats[key]), False
+    if phase in ("p1_micro", "p2_micro", "p3_micro", "p4_micro", "p5_macro", "p6_hindsight"):
+        if "mean_return" in stats:
+            return float(stats["mean_return"]), True
+        if "value_loss" in stats:
+            return float(stats["value_loss"]), False
+    return None, False
+
+
+def _still_improving(previous: float, recent: float, higher: bool, relative_tol: float, abs_tol: float) -> bool:
+    delta = (recent - previous) if higher else (previous - recent)
+    scale = max(abs(previous), abs(recent), 1e-3)
+    return delta > max(float(abs_tol), float(relative_tol) * scale)
+
+
+def consider_progress(
+    state: CurriculumState,
+    value: float | None,
+    *,
+    higher: bool,
+    patience: int,
+    min_updates: int,
+    relative_tol: float,
+    abs_tol: float,
+    max_updates: int,
+) -> tuple[bool, str]:
+    """直近の窓が前の窓より良くなっていなければ、そのステージは十分とみなす。"""
+    scope = f"{state.phase}:{state.active_subphase()}"
+    if state.progress_scope != scope:
+        state.progress_scope = scope
+        state.progress_values = []
+    if value is not None and math.isfinite(float(value)):
+        state.progress_values.append(float(value))
+        keep = max(int(min_updates), int(patience) * 4, 8)
+        if len(state.progress_values) > keep:
+            state.progress_values = state.progress_values[-keep:]
+    if state.phase_updates + 1 >= max(int(max_updates), 1):
+        return True, "cap"
+    window = max(int(patience), 1)
+    needed = max(int(min_updates), window * 2)
+    if len(state.progress_values) < needed:
+        return False, "warmup"
+    recent = sum(state.progress_values[-window:]) / window
+    previous = sum(state.progress_values[-2 * window:-window]) / window
+    if _still_improving(previous, recent, higher, relative_tol, abs_tol):
+        return False, "improving"
+    return True, "plateau"
+
+
+def _reset_progress(state: CurriculumState) -> None:
+    state.progress_values = []
+    state.progress_scope = ""
+
+
+def advance(state: CurriculumState, *, ready: bool | None = None) -> CurriculumState:
+    """1 更新後に呼ぶ。ready が None のときは更新回数、指定時はその判定で次位相へ。"""
     state.phase_updates += 1
     state.global_updates += 1
-    if state.phase_updates < state.updates_budget():
+    if ready is None:
+        ready = state.phase_updates >= state.updates_budget()
+    if not ready:
         return state
 
     state.phase_updates = 0
+    _reset_progress(state)
     if state.phase == "p7":
         state.finetune_sub_index += 1
         if state.finetune_sub_index >= len(FINETUNE_SUBPHASES):

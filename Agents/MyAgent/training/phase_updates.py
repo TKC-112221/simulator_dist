@@ -15,11 +15,13 @@ from Agents.MyAgent.agent import (
     LearnedSubstitute,
 )
 from Agents.MyAgent.training.bc import BehaviorCloningTrainer
+from Agents.MyAgent.training.hindsight import best_chunk_targets
 from Agents.MyAgent.training.ppo import PPOConfig, compute_gae, normalize, ppo_policy_loss
 from Agents.MyAgent.training.rl_policy import StochasticMacroPolicy, StochasticMicroPolicy, as_tensor
 
 
 MINIBATCH = 256
+VALUE_CLIP = 0.2
 _ADAM: dict[tuple, torch.optim.Optimizer] = {}
 
 
@@ -183,7 +185,7 @@ def update_danger(substitute: LearnedSubstitute, steps, lr: float = 1e-3) -> dic
     optim = _adam(params, lr)
     usable = token_rows + flat_rows
     if optim is None or not usable:
-        return {"danger_loss": 0.0, "samples": float(len(usable))}
+        return {"danger_loss": 0.0, "samples": 0.0, "skipped_unlabeled": 1.0}
     losses = []
 
     def _fit(chunk, batched_tokens: bool) -> None:
@@ -242,7 +244,9 @@ def _split_trajectories(steps):
     buckets: dict[str, list] = {}
     finished = []
     for step in steps:
-        key = str(getattr(step, "own_id", "") or "own")
+        own_id = str(getattr(step, "own_id", "") or "own")
+        trajectory = _event(step, "trajectory_id", None)
+        key = own_id if not trajectory else f"{trajectory}:{own_id}"
         series = buckets.setdefault(key, [])
         if series and float(step.time) + 1e-6 < float(series[-1].time):
             finished.append(series)
@@ -340,11 +344,10 @@ def update_micro_ppo(
         features, actions, old_lp, rewards, dones, histories = batch
         dones = dones.clone()
         dones[-1] = 1.0
+        # 価値ベースラインに MC 収益を入れると GAE のadvantageがほぼ0になり、
+        # policy_loss が常に消える。価値ヘッドが無いのでゼロベースラインの
+        # Monte-Carlo 方策勾配として扱う。
         values_np = np.zeros(len(rewards), dtype=np.float64)
-        running = 0.0
-        for index in range(len(rewards) - 1, -1, -1):
-            running = float(rewards[index].item()) + config.gamma * running * (1.0 - float(dones[index].item()))
-            values_np[index] = running
         advantages, returns = compute_gae(
             rewards.detach().cpu().numpy(),
             values_np,
@@ -418,6 +421,20 @@ def _critic_vector(substitute: LearnedSubstitute, feat) -> torch.Tensor:
     return as_tensor(vec)
 
 
+def _use_actor(step, update_actor: bool) -> bool:
+    if not update_actor:
+        return False
+    flag = _event(step, "train_actor", None)
+    if flag is None:
+        return True
+    return float(flag) != 0.0
+
+
+def _rule_viewpoint(step) -> bool:
+    """ドクトリンやルール相手の軌道。行動の正解としては使わない。"""
+    return str(_event(step, "viewpoint", "") or "") == "tactic"
+
+
 def update_macro_ppo(
     substitute: LearnedSubstitute,
     steps,
@@ -426,10 +443,15 @@ def update_macro_ppo(
     config: PPOConfig | None = None,
     update_actor: bool = True,
 ) -> dict[str, float]:
-    """クリティックは陣営スコアの収益。アクターはサンプルしたマクロだけを PPO する。"""
+    """自己対戦は記録した行動でアクターとクリティックを更新する。
+
+    ドクトリンやルール相手の軌道はアクターへ写さない。勝敗のある状態だけを
+    クリティックの非対称チャンク損失に渡す。
+    """
     config = config or PPOConfig()
     critic_rows = []
     actor_rows = []
+    return_chunks = []
     for series in _split_trajectories(steps):
         packed = []
         for step in series:
@@ -437,6 +459,13 @@ def update_macro_ppo(
                 continue
             packed.append(step)
         if not packed:
+            continue
+        # 報酬も終端もない見本は、価値の教師にも行動の教師にもしない。
+        has_outcome = any(
+            abs(float(_event(step, "team_reward", 0.0))) > 0.0 or bool(_event(step, "done", False))
+            for step in packed
+        )
+        if not has_outcome:
             continue
         rewards = np.asarray([float(_event(step, "team_reward", 0.0)) for step in packed], dtype=np.float64)
         dones = np.asarray([1.0 if _event(step, "done", False) else 0.0 for step in packed], dtype=np.float64)
@@ -446,15 +475,50 @@ def update_macro_ppo(
         for index in range(len(rewards) - 1, -1, -1):
             running = rewards[index] + config.gamma * running * (1.0 - dones[index])
             returns[index] = running
-        stored_values = np.asarray([float(_event(step, "value", 0.0)) for step in packed], dtype=np.float64)
-        baseline = stored_values if np.any(stored_values) else returns
+        return_chunks.append(returns)
+        # 記録された価値があるステップだけをベースラインに使う。無いときはゼロ
+        # （returnsを入れるとadvantageが潰れてactorが学習しない）。
+        stored_values = np.asarray(
+            [float(_event(step, "value", 0.0)) for step in packed],
+            dtype=np.float64,
+        )
+        has_value = any("value" in (step.events or {}) for step in packed)
+        baseline = stored_values if has_value else np.zeros_like(returns)
+        # オフポリシー価値は短い窓だけ。全残りを混ぜると終端勝敗で序盤が飽和しやすい。
+        chunk_targets = best_chunk_targets(
+            rewards,
+            baseline,
+            gamma=config.gamma,
+            windows=(3, 5, 10),
+            include_remainder=False,
+        )
         advantages, _ = compute_gae(rewards, baseline, dones, gamma=config.gamma, lam=config.lam)
-        for step, ret, advantage in zip(packed, returns, advantages):
+        for step, ret, advantage, chunk_target in zip(packed, returns, advantages, chunk_targets):
             feat = _feature(step, "macro")
-            critic_rows.append((feat, float(ret)))
+            # ルール軌跡は局所チャンク収益だけを価値へ上げる。自己対戦は通常の収益。
+            offpolicy = _rule_viewpoint(step) or not _use_actor(step, update_actor)
+            target = float(chunk_target if offpolicy else ret)
+            events = step.events or {}
+            if "value" in events:
+                old = float(events["value"])
+                target = float(np.clip(target, old - VALUE_CLIP, old + VALUE_CLIP))
+            weight = float(_event(step, "is_weight", 1.0))
+            critic_rows.append((feat, target, offpolicy, weight))
+            if offpolicy and float(advantage) > 0.0:
+                try:
+                    from Agents.MyAgent.training.tactical_init import remember_tactical_snapshot
+
+                    remember_tactical_snapshot({
+                        "time": float(step.time),
+                        "own_id": str(step.own_id),
+                        "team_reward": float(_event(step, "team_reward", 0.0)),
+                        "advantage": float(advantage),
+                    })
+                except Exception:
+                    pass
             action = _event(step, "action_raw")
             log_prob = _event(step, "log_prob")
-            if not update_actor or action is None or log_prob is None:
+            if offpolicy or action is None or log_prob is None:
                 continue
             action_arr = np.asarray(action, dtype=np.float64).reshape(-1)
             if action_arr.size != MACRO_OUTPUT_DIM:
@@ -464,23 +528,49 @@ def update_macro_ppo(
                 comm = np.zeros((0, 8), dtype=np.float64)
             else:
                 comm = np.asarray(comm, dtype=np.float64).reshape(-1, 8)
-            actor_rows.append((feat, comm, action_arr, float(log_prob), float(advantage)))
+            tokens = _feature(step, "entity_tokens")
+            mask = _feature(step, "entity_mask")
+            if tokens is None or np.asarray(tokens).size == 0:
+                tokens = np.zeros((0, LOCAL_DIM), dtype=np.float64)
+                mask = np.zeros(0, dtype=np.float64)
+            else:
+                tokens = np.asarray(tokens, dtype=np.float64).reshape(-1, LOCAL_DIM)
+                if mask is None:
+                    mask = np.ones(tokens.shape[0], dtype=np.float64)
+                else:
+                    mask = np.asarray(mask, dtype=np.float64).reshape(-1)
+            augmented = bool(_event(step, "hindsight_augmented", 0.0))
+            actor_rows.append(
+                (feat, comm, action_arr, float(log_prob), float(advantage), augmented, tokens, mask)
+            )
 
     if not critic_rows:
-        return {"policy_loss": 0.0, "value_loss": 0.0, "entropy": 0.0, "samples": 0.0}
+        return {
+            "policy_loss": 0.0,
+            "value_loss": 0.0,
+            "entropy": 0.0,
+            "mean_return": 0.0,
+            "samples": 0.0,
+        }
 
     device = _param_device(substitute.critic.net)
     critic_params = list(substitute.critic.parameters())
     critic_optim = _adam(critic_params, lr)
     value_losses = []
     if critic_optim is not None:
-        feats = torch.stack([_critic_vector(substitute, feat).to(device) for feat, _ret in critic_rows])
-        returns_t = torch.tensor([ret for _feat, ret in critic_rows], dtype=torch.float32, device=device)
+        feats = torch.stack([_critic_vector(substitute, feat).to(device) for feat, _ret, _off, _w in critic_rows])
+        returns_t = torch.tensor([ret for _feat, ret, _off, _w in critic_rows], dtype=torch.float32, device=device)
+        offpolicy_t = torch.tensor([off for _feat, _ret, off, _w in critic_rows], dtype=torch.bool, device=device)
+        weight_t = torch.tensor([w for _feat, _ret, _off, w in critic_rows], dtype=torch.float32, device=device)
         order = np.random.permutation(len(critic_rows))
         for start in range(0, len(order), config.minibatch):
             index = torch.as_tensor(order[start:start + config.minibatch], dtype=torch.long, device=device)
-            value = substitute.critic.net(feats[index])
-            loss = torch.mean((value - returns_t[index]) ** 2)
+            value = substitute.critic.net(feats[index]).reshape(-1)
+            residual = returns_t[index] - value
+            # オフポリシーは V が目標を下回るときだけ罰する。上回るチャンクは 0。
+            squared = torch.where(offpolicy_t[index], torch.relu(residual) ** 2, residual ** 2)
+            weights = weight_t[index]
+            loss = torch.sum(squared * weights) / weights.sum().clamp_min(1e-6)
             critic_optim.zero_grad()
             loss.backward()
             nn.utils.clip_grad_norm_(critic_params, 1.0)
@@ -506,6 +596,7 @@ def update_macro_ppo(
             action_t = as_tensor(np.stack([row[2] for row in actor_rows]), device=device)
             old_t = as_tensor(np.asarray([row[3] for row in actor_rows], dtype=np.float64), device=device)
             adv_t = as_tensor(advantages, device=device)
+            hindsight = np.asarray([bool(row[5]) for row in actor_rows], dtype=bool)
             comms = [np.asarray(row[1], dtype=np.float64).reshape(-1, 8) for row in actor_rows]
             comm_width = max((int(comm.shape[0]) for comm in comms), default=0)
             if comm_width == 0:
@@ -522,6 +613,42 @@ def update_macro_ppo(
                     mask_np[index, :taken] = True
                 comm_t = as_tensor(comm_np, device=device)
                 comm_mask = torch.as_tensor(mask_np, device=device)
+            entity_rows = [np.asarray(row[6], dtype=np.float64).reshape(-1, LOCAL_DIM) for row in actor_rows]
+            entity_masks = [np.asarray(row[7], dtype=np.float64).reshape(-1) for row in actor_rows]
+            entity_width = max((int(row.shape[0]) for row in entity_rows), default=0)
+            if entity_width == 0:
+                entities_t = None
+                entity_mask_t = None
+            else:
+                entity_np = np.zeros((len(actor_rows), entity_width, LOCAL_DIM), dtype=np.float64)
+                entity_mask_np = np.zeros((len(actor_rows), entity_width), dtype=np.bool_)
+                for index, (tokens, mask_row) in enumerate(zip(entity_rows, entity_masks)):
+                    taken = min(int(tokens.shape[0]), entity_width)
+                    if taken == 0:
+                        continue
+                    entity_np[index, :taken] = tokens[:taken]
+                    if mask_row.size:
+                        entity_mask_np[index, :taken] = mask_row[:taken] > 0.5
+                    else:
+                        entity_mask_np[index, :taken] = True
+                entities_t = as_tensor(entity_np, device=device)
+                entity_mask_t = torch.as_tensor(entity_mask_np, device=device)
+            if bool(np.any(hindsight)):
+                # 反転サンプルの行動は元の対数確率と対応しない。更新直前の方策で取り直す。
+                index = torch.as_tensor(np.flatnonzero(hindsight), dtype=torch.long, device=device)
+                mask = None if comm_mask is None else comm_mask[index]
+                ent_mask = None if entity_mask_t is None else entity_mask_t[index]
+                ents_batch = None if entities_t is None else entities_t[index]
+                with torch.no_grad():
+                    fresh, _entropy = policy.evaluate(
+                        feat_t[index],
+                        comm_t[index],
+                        action_t[index],
+                        mask,
+                        entities=ents_batch,
+                        entity_mask=ent_mask,
+                    )
+                old_t[index] = fresh
             losses = []
             ents = []
             order = np.random.permutation(len(actor_rows))
@@ -529,7 +656,16 @@ def update_macro_ppo(
                 for start in range(0, len(order), config.minibatch):
                     index = torch.as_tensor(order[start:start + config.minibatch], dtype=torch.long, device=device)
                     mask = None if comm_mask is None else comm_mask[index]
-                    log_p, ent = policy.evaluate(feat_t[index], comm_t[index], action_t[index], mask)
+                    ent_mask = None if entity_mask_t is None else entity_mask_t[index]
+                    ents_batch = None if entities_t is None else entities_t[index]
+                    log_p, ent = policy.evaluate(
+                        feat_t[index],
+                        comm_t[index],
+                        action_t[index],
+                        mask,
+                        entities=ents_batch,
+                        entity_mask=ent_mask,
+                    )
                     p_loss = ppo_policy_loss(log_p, old_t[index], adv_t[index], config.clip_eps)
                     loss = p_loss - config.entropy_coef * ent.mean()
                     optim.zero_grad()
@@ -541,11 +677,14 @@ def update_macro_ppo(
             policy_loss = float(np.mean(losses) if losses else 0.0)
             entropy = float(np.mean(ents) if ents else 0.0)
 
+    pooled_returns = np.concatenate(return_chunks) if return_chunks else np.zeros(0, dtype=np.float64)
     return {
         "policy_loss": policy_loss,
         "value_loss": float(np.mean(value_losses) if value_losses else 0.0),
         "entropy": entropy,
+        "mean_return": float(np.mean(pooled_returns) if pooled_returns.size else 0.0),
         "samples": float(len(critic_rows)),
+        "actor_samples": float(len(actor_rows)),
     }
 
 
@@ -569,8 +708,7 @@ def dispatch_phase_update(
     if phase == "p5_macro":
         return update_macro_ppo(substitute, steps, policy=macro_policy, update_actor=True)
     if phase == "p6_hindsight":
-        # rule は critic のみ、selfplay は actor+critic。呼び出し側で steps を絞る想定だが、
-        # ここでも source_mix を見る。
+        # バッチ全体がルールならアクターを止める。混在時はステップの train_actor で分ける。
         update_actor = source_mix != "rule"
         return update_macro_ppo(substitute, steps, policy=macro_policy, update_actor=update_actor)
     return {"skipped": 1.0}
