@@ -119,6 +119,23 @@ def default_scenarios() -> list[dict]:
     return tactical_situations()
 
 
+def apply_tactical_scenario(match: dict, scenario: dict | list | None) -> bool:
+    """戦闘機の初期箱を差し替え、護衛機の箱は末尾に残す。配置が無ければ何もしない。"""
+    if isinstance(scenario, list):
+        groups = list(scenario)
+    else:
+        groups = fighter_groups(scenario)
+    if not groups:
+        return False
+    states = match.get("initial_states")
+    escorted = [
+        item for item in states
+        if isinstance(item, dict) and item.get("type") == "escorted"
+    ] if isinstance(states, list) else []
+    match["initial_states"] = list(groups) + escorted
+    return True
+
+
 def fighter_groups(scenario: dict | None) -> list:
     if not isinstance(scenario, dict):
         return []

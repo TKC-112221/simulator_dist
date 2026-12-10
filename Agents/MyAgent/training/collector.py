@@ -315,6 +315,7 @@ class EpisodeCollector:
         )
         from Agents.MyAgent.doctrines import DOCTRINES
         from Agents.MyAgent.training.bc import attach_bc_features
+        from Agents.MyAgent.training.outcomes import attach_future
         from Agents.MyAgent.training.tactical_init import element_frames
 
         written = 0
@@ -337,10 +338,10 @@ class EpisodeCollector:
                     team=team,
                     collector="doctrine-library",
                 )
-                history_frames = []
+                parsed = []
                 for frame in frames:
-                    history_frames.append(frame)
-                    history = ObservationHistory(tuple(parse_step(item_frame) for item_frame in history_frames))
+                    parsed.append(parse_step(frame))
+                    history = ObservationHistory(tuple(parsed[-8:]))
                     step = pipeline.step(history)
                     features = attach_bc_features(history, step)
                     # ドクトリン短軌道にも危険度の教師を残す（実被弾が無いのでルール危険度を代理）。
@@ -359,6 +360,8 @@ class EpisodeCollector:
                             "danger_label": danger_proxy,
                         },
                     )
+                for index in range(len(parsed) - 1):
+                    attach_future(episode.steps[index], parsed[index], parsed[index + 1])
                 self.store.add_episode(episode)
                 written += 1
         self._note("doctrine_library", episodes=float(written))

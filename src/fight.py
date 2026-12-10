@@ -203,13 +203,9 @@ class Fight():
         #         }
         #     }
         # 訓練側が戦術配置を渡したときだけ、戦闘機の初期箱を差し替える。護衛機は残す。
-        override = match_config.get("tactical_initial_states")
-        if isinstance(override, list) and override:
-            escorted = [
-                item for item in match_config["initial_states"]
-                if isinstance(item, dict) and item.get("type") == "escorted"
-            ]
-            match_config["initial_states"] = list(override) + escorted
+        from Agents.MyAgent.training.tactical_init import apply_tactical_scenario
+
+        apply_tactical_scenario(match_config, match_config.get("tactical_initial_states"))
         self.match_config = match_config
         self.matchMaker = R8ContestMatchMakerForEvaluation({"match_config":match_config})
         self.reverse = False

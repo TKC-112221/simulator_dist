@@ -209,6 +209,21 @@ class LearnerWorker:
             if tensor.numel() == policy.head.log_std.numel():
                 policy.head.log_std.data.copy_(tensor)
 
+    def _actor_starved(self, active: str, stats: dict) -> bool:
+        if active in ("p5_macro", "p6_hindsight") and float(stats.get("actor_samples", 0.0)) <= 0.0:
+            return True
+        if active in ("p1_micro", "p2_micro", "p3_micro", "p4_micro") and float(stats.get("samples", 0.0)) <= 0.0:
+            return True
+        return False
+
+    def _at_phase_cap(self) -> bool:
+        """この更新でステージの回数上限に達するか。advance は呼び出し後に回数を足す。"""
+        if self.config.advance_mode == "progress" and self.curriculum.phase_budgets is None:
+            cap = phase_progress_cap(self.curriculum, self.config.progress_max_updates)
+        else:
+            cap = self.curriculum.updates_budget()
+        return self.curriculum.phase_updates + 1 >= max(int(cap), 1)
+
     def _bc_gate_ok(self) -> bool:
         if not self.curriculum.require_bc_checkpoint:
             return True
@@ -366,14 +381,14 @@ class LearnerWorker:
                 abs_tol=self.config.progress_abs_tol,
                 max_updates=phase_progress_cap(self.curriculum, self.config.progress_max_updates),
             )
-        # count / progress 共通: log_prob が無いとアクター損失が 0 のまま位相だけ進む。
-        # その場合は昇格を止め、収集を待つ。
-        if active in ("p5_macro", "p6_hindsight") and float(stats.get("actor_samples", 0.0)) <= 0.0:
+        # log_prob が無い更新では位相を進めない。ただしステージ上限では待たずに進む。
+        # 上限が無いと、見本だけのバッファで p5 以降が永久に止まる。
+        if self._actor_starved(active, stats) and not self._at_phase_cap():
             ready = False
             reason = "waiting_actor_samples"
-        if active in ("p1_micro", "p2_micro", "p3_micro", "p4_micro") and float(stats.get("samples", 0.0)) <= 0.0:
+        if active in ("p0_predictor", "p4b_danger") and float(stats.get("samples", 0.0)) <= 0.0 and not self._at_phase_cap():
             ready = False
-            reason = "waiting_actor_samples"
+            reason = "waiting_labels"
         self.curriculum = advance(self.curriculum, ready=ready)
         self.updates = self.curriculum.global_updates
         advanced = (
@@ -387,7 +402,7 @@ class LearnerWorker:
             version_tag = f"ft{self.curriculum.finetune_cycle}-{active}"
         self.policy_version = f"u{self.updates}-{version_tag}-{int(time.time())}"
 
-        if self.updates % max(self.config.publish_every, 1) == 0:
+        if self.updates == 1 or self.updates % max(self.config.publish_every, 1) == 0:
             try:
                 self.store.publish_checkpoint(
                     _cpu_tree(self.substitute.state_dict()),

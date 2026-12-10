@@ -134,20 +134,8 @@ class SharedReplayStore:
         while len(chosen) < count and (rule_paths or self_paths):
             pool = self_paths or rule_paths
             chosen.append(pool[int(rng.integers(0, len(pool)))])
-        # 収集側が容量超過でファイルを消すと、一覧の直後に開くと消えている。
-        # 巨大ファイルは読まずに飛ばす（OOM / Docker 切断の再発防止）。
-        episodes = []
-        seen = set()
-        for path in list(chosen[:count]) + rule_paths + self_paths:
-            if path in seen:
-                continue
-            seen.add(path)
-            try:
-                episodes.append(self.load_episode(path))
-            except (FileNotFoundError, json.JSONDecodeError, OversizedEpisode, OSError, MemoryError):
-                continue
-            if len(episodes) >= count:
-                break
+        # 復元抽出は同じ軌跡を複数回返してよい。読めないファイルだけ飛ばす。
+        episodes = self._load_sampled(chosen[:count], rule_paths + self_paths, count)
         return episodes
 
     def sample_source(
@@ -170,16 +158,33 @@ class SharedReplayStore:
             return []
         index = rng.choice(len(paths), size=min(count, len(paths)), replace=len(paths) < count)
         chosen = [paths[int(item)] for item in np.asarray(index).reshape(-1)]
-        episodes = []
-        seen = set()
-        for path in chosen + paths:
-            if path in seen:
-                continue
-            seen.add(path)
+        return self._load_sampled(chosen, paths, count)
+
+    def _load_sampled(self, chosen: list[str], fallback: list[str], count: int) -> list[EpisodeRecord]:
+        """選ばれた順に読む。同じパスの重複は残し、壊れたファイルは代わりを探す。"""
+        episodes: list[EpisodeRecord] = []
+        failed: set[str] = set()
+
+        def load(path: str) -> EpisodeRecord | None:
+            if path in failed:
+                return None
             try:
-                episodes.append(self.load_episode(path))
+                return self.load_episode(path)
             except (FileNotFoundError, json.JSONDecodeError, OversizedEpisode, OSError, MemoryError):
+                failed.add(path)
+                return None
+
+        for path in chosen:
+            episode = load(path)
+            if episode is not None:
+                episodes.append(episode)
+        if len(episodes) >= count:
+            return episodes[:count]
+        for path in fallback:
+            episode = load(path)
+            if episode is None:
                 continue
+            episodes.append(episode)
             if len(episodes) >= count:
                 break
         return episodes

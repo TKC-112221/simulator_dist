@@ -183,6 +183,7 @@ class BothSidesBufferTest(unittest.TestCase):
                 names.add(episode.meta.get("doctrine"))
                 self.assertEqual(episode.meta.get("viewpoint"), "tactic")
                 self.assertTrue(episode.steps[0].teacher)
+                self.assertIn("next_state", episode.steps[0].teacher)
             self.assertEqual(teams, {"Red", "Blue"})
             self.assertGreaterEqual(len(names), 12)
 
