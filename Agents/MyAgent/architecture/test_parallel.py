@@ -60,7 +60,9 @@ class SharedBufferTest(unittest.TestCase):
                     steps=[_step()],
                 )
                 store.add_episode(episode)
-            self.assertEqual(store.count(), 3)
+            self.assertEqual(store.count("rule"), 3)
+            self.assertEqual(store.count("selfplay"), 2)
+            self.assertEqual(store.count(), 5)
             mixed = store.sample_episodes(4, rule_fraction=0.5)
             self.assertEqual(len(mixed), 4)
             path = store.publish_checkpoint({"x": 1}, "u1")
@@ -68,6 +70,64 @@ class SharedBufferTest(unittest.TestCase):
             current, ver = store.latest_checkpoint()
             self.assertIsNotNone(current)
             self.assertEqual(ver, "u1")
+
+    def test_rule_arrivals_do_not_delete_selfplay(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SharedReplayStore(tmp, max_episodes=2, max_bytes=10_000_000)
+            for index in range(2):
+                store.add_episode(EpisodeRecord(f"s{index}", "p5_macro", "u1", "selfplay", steps=[_step()]))
+            for index in range(5):
+                store.add_episode(EpisodeRecord(f"r{index}", "collect", "rule-teacher", "rule", steps=[_step()]))
+            self.assertEqual(store.count("selfplay"), 2)
+            self.assertEqual(store.count("rule"), 2)
+            kept = {store.load_episode(path).episode_id for path in store.list_paths("selfplay")}
+            self.assertEqual(kept, {"s0", "s1"})
+
+    def test_listing_skips_a_file_deleted_by_the_collector(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = SharedReplayStore(tmp, max_episodes=5, max_bytes=10_000_000)
+            path = store.add_episode(EpisodeRecord("gone", "p4_micro", "u1", "selfplay", steps=[_step()]))
+            os.remove(path)
+            self.assertEqual(store.list_paths("selfplay"), [])
+
+    def test_missing_simulator_is_logged_and_not_repeated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            collector = EpisodeCollector(
+                CollectorConfig(store_root=tmp, mode="fight", source="selfplay", phase="p5_macro")
+            )
+
+            def missing():
+                raise ModuleNotFoundError("No module named 'timeout_decorator'")
+
+            collector._import_fight = missing
+            self.assertIsNone(collector.collect_fight_once())
+            self.assertIsNone(collector.collect_fight_once())
+            path = os.path.join(tmp, "collector", "events.jsonl")
+            with open(path, encoding="utf-8") as handle:
+                lines = [line for line in handle if "simulator_unavailable" in line]
+            self.assertEqual(len(lines), 1)
+            self.assertIn("timeout_decorator", lines[0])
+
+    def test_macro_start_collects_selfplay_before_curriculum_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            collector = EpisodeCollector(CollectorConfig(store_root=tmp, mode="fight", source="selfplay", phase="p5_macro"))
+            self.assertTrue(collector._learned_fights_ready())
+            early = EpisodeCollector(CollectorConfig(store_root=tmp, mode="fight", source="selfplay", phase="p1_micro"))
+            self.assertFalse(early._learned_fights_ready())
+
+    def test_every_matchup_includes_a_closing_doctrine(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            collector = EpisodeCollector(CollectorConfig(store_root=tmp, mode="fight", phase="p5_macro"))
+            closers = {"spread_commit", "drag_bait"}
+            others = set()
+            for cursor in range(48):
+                roster = collector._roster_at(cursor)
+                sides = {roster["red"], roster["blue"]}
+                self.assertTrue(sides & closers)
+                self.assertEqual(len(sides), 2)
+                self.assertIn(roster["doctrine"], closers)
+                others.add(roster["other"])
+            self.assertGreater(len(others), 2)
 
     def test_each_training_run_keeps_its_own_weights(self):
         import torch

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import numpy as np
 import torch
@@ -21,7 +22,12 @@ from Agents.MyAgent.training.envs.missile_evasion import evasion_command
 from Agents.MyAgent.training.envs.scripted_micro import build_scripted_command
 from Agents.MyAgent.training.outcomes import attach_future
 from Agents.MyAgent.training.recording import TrajectoryBuffer, serialize_pipeline_step
-from Agents.MyAgent.training.rewards import MicroRewardInputs, micro_reward
+from Agents.MyAgent.training.rewards import (
+    MicroRewardInputs,
+    action_follow_errors,
+    follow_match_reward,
+    micro_reward,
+)
 from Agents.MyAgent.training.rl_policy import StochasticMicroPolicy, as_tensor
 
 
@@ -78,9 +84,13 @@ def collect_micro_rl_episode(
         live, outcome = step_kinematics(live, action, dt=float(observation.dt or 1.0))
         offset = command.target_pose[:3] - observation.ownship.position
         distance = float(np.linalg.norm(offset))
-        forward = observation.ownship.forward / max(float(np.linalg.norm(observation.ownship.forward)), 1e-6)
-        heading = float(np.arccos(np.clip(np.dot(forward, offset / max(distance, 1e-6)), -1.0, 1.0)))
-        speed_err = float(np.linalg.norm(command.target_pose[3:6]) - observation.ownship.speed)
+        if command.has_target_pose:
+            reference = command.target_pose[3:6]
+        else:
+            reference = observation.ownship.velocity
+        heading, speed_err = action_follow_errors(
+            action.desired_direction, action.desired_speed, reference
+        )
         done = index == horizon - 1 or outcome["died"]
         reward = micro_reward(
             _phase_number(phase),
@@ -96,11 +106,15 @@ def collect_micro_rl_episode(
                 elapsed_steps=index + 1,
             ),
         )
+        reward["follow"] = follow_match_reward(heading, speed_err)
+        reward["total"] = float(reward["total"] + reward["follow"])
         record = serialize_pipeline_step(
             step,
             events={
                 "reward": reward["total"],
                 "reward_terms": reward,
+                "follow_heading_deg": math.degrees(heading),
+                "follow_speed_mps": speed_err,
                 "log_prob": log_prob,
                 "action_raw": action_raw.tolist(),
                 "team_reward": 0.0,
@@ -122,6 +136,96 @@ def collect_micro_rl_episode(
         attach_future(record, observation, nxt, add_death_reward=False)
         if outcome["died"]:
             record.events["danger_label"] = 1.0
+        episode.append(record)
+        if done:
+            break
+    return episode
+
+
+def collect_macro_rl_episode(
+    substitute,
+    frames: list[dict],
+    buffer: TrajectoryBuffer,
+    episode_id: str,
+    phase: str,
+    policy_version: str = "learner",
+    source: str = "selfplay",
+):
+    """確率的マクロの行動と log_prob を、短い運動学ロールアウトに残す。"""
+    from Agents.MyAgent.agent import MACRO_OUTPUT_DIM, build_entity_tokens, decode_macro, macro_features
+    from Agents.MyAgent.training.rl_policy import StochasticMacroPolicy
+
+    policy = StochasticMacroPolicy(substitute.macro.net, MACRO_OUTPUT_DIM)
+    learner = build_learned_pipeline(substitute=substitute)
+    learner.reset()
+    episode = buffer.start_episode(episode_id, phase=phase, source=source, policy_version=policy_version)
+    if not frames:
+        return episode
+    live = copy.deepcopy(frames[0])
+    history_steps = []
+    horizon = max(len(frames), 1)
+    for index in range(horizon):
+        history_steps.append(parse_step(live))
+        history = ObservationHistory(tuple(history_steps[-8:]))
+        observation = history.latest
+        step = learner.step(history)
+        features = attach_bc_features(history, step)
+        grid = np.asarray([-1.0, -0.5, 0.0, 0.5, 1.0], dtype=np.float64)
+        features["macro"] = macro_features(
+            history,
+            step.prediction,
+            step.threat,
+            step.weapon_count,
+            step.danger_batch,
+            step.feedback_in,
+            grid,
+        )
+        tokens, mask = build_entity_tokens(observation)
+        features["entity_tokens"] = tokens.reshape(-1)
+        features["entity_mask"] = mask.astype(np.float64)
+        with torch.no_grad():
+            comms = features.get("macro_comms")
+            comms_t = as_tensor(np.asarray(comms, dtype=np.float64).reshape(-1, 8)) if np.asarray(comms).size else as_tensor(np.zeros((0, 8)))
+            entities_t = as_tensor(tokens) if tokens.size else None
+            entity_mask_t = torch.as_tensor(mask) if mask.size else None
+            sample = policy.act(
+                as_tensor(np.asarray(features["macro"], dtype=np.float64)),
+                comms_t,
+                entities=entities_t,
+                entity_mask=entity_mask_t,
+            )
+        action_raw = sample.action.detach().cpu().numpy().reshape(-1)
+        log_prob = float(sample.log_prob.detach().cpu().numpy().reshape(-1)[0])
+        stage = int(getattr(learner.macro, "protocol_stage", 1))
+        macro = decode_macro(action_raw, observation.ownship.entity_id, observation.ownship.position, stage)
+        commanded = np.asarray(macro.command.target_pose[3:6], dtype=np.float64)
+        speed = float(np.linalg.norm(commanded))
+        direction = commanded / speed if speed > 1e-6 else np.array([0.0, 1.0, 0.0], dtype=np.float64)
+
+        class _Fly:
+            desired_direction = direction
+            desired_speed = max(speed, 200.0)
+            launch = False
+
+        before = np.asarray(observation.ownship.position, dtype=np.float64)
+        live, _outcome = step_kinematics(live, _Fly(), dt=float(observation.dt or 1.0))
+        after = np.asarray(live["ownship"]["position"], dtype=np.float64)
+        closed = float(np.linalg.norm(before) - np.linalg.norm(after))
+        done = index == horizon - 1
+        record = serialize_pipeline_step(
+            step,
+            events={
+                "reward": closed / 1000.0,
+                "log_prob": log_prob,
+                "action_raw": action_raw.tolist(),
+                "team_reward": closed / 1000.0,
+                "done": done,
+                "viewpoint": "counter",
+            },
+            features=features,
+        )
+        nxt = parse_step(live)
+        attach_future(record, observation, nxt, add_death_reward=False)
         episode.append(record)
         if done:
             break

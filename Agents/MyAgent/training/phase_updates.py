@@ -207,11 +207,12 @@ def update_danger(substitute: LearnedSubstitute, steps, lr: float = 1e-3) -> dic
                     taken = min(scalar_need, row.size)
                     scalar_np[index, :taken] = row[:taken]
                 flat_np[index, : flat_rows_np[index].size] = flat_rows_np[index]
-            pred = substitute.danger_model.net(
+            raw = substitute.danger_model.net(
                 features=as_tensor(flat_np, device=device),
                 tokens=as_tensor(tokens_np, device=device),
                 mask=torch.as_tensor(mask_np, device=device),
                 scalars=as_tensor(scalar_np, device=device),
+                logits=True,
             )
         else:
             flat_need = int(substitute.danger_model.net.flat_fallback.in_dim)
@@ -220,14 +221,20 @@ def update_danger(substitute: LearnedSubstitute, steps, lr: float = 1e-3) -> dic
                 row = np.asarray(feats["danger"], dtype=np.float64).reshape(-1)
                 taken = min(flat_need, row.size)
                 flat_np[index, :taken] = row[:taken]
-            pred = substitute.danger_model.net(features=as_tensor(flat_np, device=device))
-        prob = (0.5 * (pred.reshape(-1) + 1.0)).clamp(1e-4, 1 - 1e-4)
-        loss = nn.functional.binary_cross_entropy(prob, labels)
+            raw = substitute.danger_model.net(features=as_tensor(flat_np, device=device), logits=True)
+        # tanh の端では勾配が消える。被弾期待は tanh の前の値で合わせる。
+        raw = raw.reshape(-1)
+        target = (labels * 2.0 - 1.0).clamp(-0.999, 0.999)
+        target_logit = 0.5 * torch.log((1.0 + target) / (1.0 - target))
+        loss = nn.functional.mse_loss(raw, target_logit)
         optim.zero_grad()
         loss.backward()
         nn.utils.clip_grad_norm_(params, 1.0)
         optim.step()
-        losses.append(float(loss.item()))
+        with torch.no_grad():
+            prob = (0.5 * (torch.tanh(raw) + 1.0)).clamp(1e-4, 1.0 - 1e-4)
+            reported = nn.functional.binary_cross_entropy(prob, labels)
+        losses.append(float(reported.item()))
 
     for rows, use_tokens in ((token_rows, True), (flat_rows, False)):
         if not rows:
@@ -327,6 +334,23 @@ def _evaluate_micro_rows(policy, features, actions, histories, idx) -> tuple[tor
     return policy.evaluate(feat, act, seq, torch.tensor(lengths, dtype=torch.long))
 
 
+def _follow_means(steps) -> dict[str, float]:
+    headings, speeds = [], []
+    for step in steps:
+        heading = _event(step, "follow_heading_deg", None)
+        speed = _event(step, "follow_speed_mps", None)
+        if heading is None or speed is None:
+            continue
+        headings.append(float(heading))
+        speeds.append(float(speed))
+    if not headings:
+        return {}
+    return {
+        "follow_heading_deg": float(np.mean(headings)),
+        "follow_speed_mps": float(np.mean(speeds)),
+    }
+
+
 def update_micro_ppo(
     substitute: LearnedSubstitute,
     steps,
@@ -361,8 +385,9 @@ def update_micro_ppo(
         adv_rows.append(advantages)
         ret_rows.append(returns)
         history_rows.append(histories)
+    follow = _follow_means(steps)
     if not feature_rows:
-        return {"policy_loss": 0.0, "entropy": 0.0, "mean_return": 0.0, "samples": 0.0}
+        return {"policy_loss": 0.0, "entropy": 0.0, "mean_return": 0.0, "samples": 0.0, **follow}
 
     device = _param_device(substitute.micro.net)
     features = torch.cat(feature_rows, dim=0).to(device)
@@ -384,6 +409,7 @@ def update_micro_ppo(
             "entropy": 0.0,
             "mean_return": float(np.mean(returns) if len(returns) else 0.0),
             "samples": float(n),
+            **follow,
         }
     order = np.random.permutation(n)
     for _ in range(config.epochs):
@@ -406,6 +432,7 @@ def update_micro_ppo(
         "entropy": float(np.mean(stats["entropy"]) if stats["entropy"] else 0.0),
         "mean_return": float(np.mean(returns) if len(returns) else 0.0),
         "samples": float(n),
+        **follow,
     }
 
 

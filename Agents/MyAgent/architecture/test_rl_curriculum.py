@@ -18,10 +18,13 @@ from Agents.MyAgent.training.curriculum import (
     CurriculumState,
     advance,
     apply_freeze,
+    apply_micro_follow_gate,
     consider_progress,
     load_curriculum,
+    micro_follow_met,
     publish_curriculum,
     resolve_finetune_cycles,
+    stage_metric,
 )
 from Agents.MyAgent.training.envs.missile_evasion import build_evasion_frames
 from Agents.MyAgent.training.envs.scripted_micro import build_scripted_command, mutate_frames_for_phase
@@ -165,6 +168,50 @@ class CurriculumTest(unittest.TestCase):
         state = advance(state, ready=ready)
         self.assertEqual(reason, "cap")
         self.assertEqual(state.phase, "p2_micro")
+
+    def test_micro_stage_tracks_command_follow(self):
+        value, higher = stage_metric(
+            "p1_micro",
+            {"samples": 8.0, "mean_return": 1.95, "follow_heading_deg": 74.0, "follow_speed_mps": 120.0},
+        )
+        self.assertFalse(higher)
+        self.assertGreater(value, 2.0)
+        self.assertFalse(micro_follow_met({"follow_heading_deg": 74.0, "follow_speed_mps": 120.0}))
+        self.assertTrue(micro_follow_met({"follow_heading_deg": 12.0, "follow_speed_mps": 18.0}))
+        self.assertIsNone(micro_follow_met({"mean_return": 1.95}))
+
+    def test_micro_budget_waits_for_the_follow_gate(self):
+        stats = {"samples": 32.0, "follow_heading_deg": 74.0, "follow_speed_mps": 120.0}
+        ready, reason = apply_micro_follow_gate(
+            "p1_micro", stats, None, "budget", phase_updates=39, budget=40, cap=160
+        )
+        self.assertFalse(ready)
+        self.assertEqual(reason, "follow")
+        ready, reason = apply_micro_follow_gate(
+            "p1_micro", stats, True, "plateau", phase_updates=10, budget=40, cap=160
+        )
+        self.assertFalse(ready)
+        self.assertEqual(reason, "follow")
+        ready, reason = apply_micro_follow_gate(
+            "p1_micro",
+            {"samples": 32.0, "follow_heading_deg": 10.0, "follow_speed_mps": 12.0},
+            None,
+            "budget",
+            phase_updates=39,
+            budget=40,
+            cap=160,
+        )
+        self.assertIsNone(ready)
+        ready, reason = apply_micro_follow_gate(
+            "p1_micro", stats, None, "budget", phase_updates=159, budget=40, cap=160
+        )
+        self.assertTrue(ready)
+        self.assertEqual(reason, "cap")
+        ready, reason = apply_micro_follow_gate(
+            "p5_macro", stats, True, "plateau", phase_updates=39, budget=40, cap=160
+        )
+        self.assertTrue(ready)
+        self.assertEqual(reason, "plateau")
 
     def test_resolve_env(self):
         os.environ["MYAGENT_FINETUNE_CYCLES"] = "4"
@@ -612,6 +659,23 @@ class LearnerPhaseTest(unittest.TestCase):
         ))
 
 
+class MicroFollowRewardTest(unittest.TestCase):
+    def test_decoded_action_is_scored_against_the_command(self):
+        from Agents.MyAgent.training.rewards import action_follow_errors, follow_match_reward
+
+        command = np.array([320.0, 0.0, 0.0])
+        matched = action_follow_errors(np.array([1.0, 0.0, 0.0]), 320.0, command)
+        missed = action_follow_errors(np.array([0.0, 1.0, 0.0]), 200.0, command)
+        self.assertAlmostEqual(matched[0], 0.0, places=5)
+        self.assertAlmostEqual(matched[1], 0.0, places=5)
+        self.assertAlmostEqual(missed[0], np.pi / 2.0, places=5)
+        self.assertAlmostEqual(missed[1], 120.0, places=5)
+        self.assertGreater(follow_match_reward(*matched), follow_match_reward(*missed) + 1.0)
+        held = action_follow_errors(np.array([0.0, 1.0, 0.0]), 250.0, np.array([0.0, 250.0, 0.0]))
+        self.assertAlmostEqual(held[0], 0.0, places=5)
+        self.assertAlmostEqual(held[1], 0.0, places=5)
+
+
 class PredictorUpdateTest(unittest.TestCase):
     def test_predictor_uses_next_observation(self):
         from Agents.MyAgent.training.phase_updates import update_micro_ppo
@@ -626,6 +690,65 @@ class PredictorUpdateTest(unittest.TestCase):
         self.assertGreater(stats["samples"], 0.0)
         self.assertNotIn("fallback_mse", update_micro_ppo(trainer.substitute, steps))
         self.assertEqual(update_micro_ppo(trainer.substitute, steps)["samples"], 0.0)
+
+    def test_macro_rollout_keeps_log_prob(self):
+        from Agents.MyAgent.agent import MACRO_OUTPUT_DIM, LearnedSubstitute
+        from Agents.MyAgent.training.rollout import collect_macro_rl_episode
+
+        buffer = TrajectoryBuffer(4)
+        episode = collect_macro_rl_episode(
+            LearnedSubstitute(),
+            [calm_frame(time=0.0), calm_frame(time=1.0)],
+            buffer,
+            "macro",
+            "p5_macro",
+        )
+        self.assertEqual(episode.source, "selfplay")
+        self.assertGreater(len(episode.steps), 0)
+        action = episode.steps[0].events["action_raw"]
+        self.assertEqual(len(action), MACRO_OUTPUT_DIM)
+        self.assertIn("log_prob", episode.steps[0].events)
+        self.assertTrue(episode.steps[-1].events["done"])
+
+    def test_danger_labels_and_saturated_head(self):
+        import torch
+
+        from Agents.MyAgent.agent import parse_step
+        from Agents.MyAgent.training.bc import collect_bc_episode_with_features
+        from Agents.MyAgent.training.outcomes import attach_future
+        from Agents.MyAgent.training.phase_updates import update_danger
+
+        trainer = BehaviorCloningTrainer()
+        evasion = collect_bc_episode_with_features(
+            trainer,
+            build_evasion_frames(3, seed=1),
+            TrajectoryBuffer(4),
+            "danger",
+        )
+        self.assertGreater(float(evasion.steps[0].events["danger_label"]), 0.2)
+        calm = collect_bc_episode_with_features(
+            trainer,
+            [calm_frame(time=0.0), calm_frame(time=1.0)],
+            TrajectoryBuffer(4),
+            "calm",
+        )
+        self.assertEqual(float(calm.steps[0].events["danger_label"]), 0.0)
+        calm.steps[0].events["danger_label"] = 0.4
+        attach_future(calm.steps[0], parse_step(calm_frame(time=0.0)), parse_step(calm_frame(time=1.0)))
+        self.assertAlmostEqual(float(calm.steps[0].events["danger_label"]), 0.4)
+
+        net = trainer.substitute.danger_model.net
+        with torch.no_grad():
+            net.head.bias.fill_(-8.0)
+            net.flat_fallback.head.bias.fill_(-8.0)
+        for step in evasion.steps:
+            step.events["danger_label"] = 1.0
+        before = float(net.head.bias.detach().mean())
+        stats = update_danger(trainer.substitute, evasion.steps, lr=1.0)
+        after = float(net.head.bias.detach().mean())
+        self.assertGreater(stats["samples"], 0.0)
+        self.assertGreater(stats["danger_loss"], 0.01)
+        self.assertGreater(after, before)
 
     def test_kinematic_step_moves_and_terminal_score(self):
         from Agents.MyAgent.agent import MicroAction

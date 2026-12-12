@@ -2,7 +2,7 @@
 
 - source ごとにディレクトリを分ける（rule / selfplay）
 - エピソードは 1 ファイル。追加は原子的リネーム
-- FIFO で max_episodes / max_bytes を超えた分を捨てる
+- ルールと自己対戦は別々に、max_episodes / max_bytes を超えた古い分を捨てる
 - メタに policy_version を必ず残す
 - チェックポイントは current.pt を最新として上書きし、更新ごとのファイルも残す
 - 学習の起動ごとに checkpoints/runs/<run_id>/ へ別保存し、過去の run は消さない
@@ -82,7 +82,15 @@ class SharedReplayStore:
             paths = self._list_dir(self.selfplay_dir)
         else:
             raise ValueError(source)
-        return sorted(paths, key=lambda path: os.path.getmtime(path))
+        stamped = []
+        for path in paths:
+            try:
+                stamped.append((os.path.getmtime(path), path))
+            except OSError:
+                # 収集側が古いファイルを消した直後は、一覧に残っていてももう読めない。
+                continue
+        stamped.sort(key=lambda item: item[0])
+        return [path for _stamp, path in stamped]
 
     def count(self, source: str | None = None) -> int:
         return len(self.list_paths(source))
@@ -318,16 +326,18 @@ class SharedReplayStore:
         ]
 
     def _enforce_capacity(self) -> None:
-        paths = self.list_paths()
-        while len(paths) > self.max_episodes:
-            oldest = paths.pop(0)
-            self._try_remove(oldest)
-        total = sum(os.path.getsize(path) for path in paths if os.path.isfile(path))
-        while paths and total > self.max_bytes:
-            oldest = paths.pop(0)
-            size = os.path.getsize(oldest) if os.path.isfile(oldest) else 0
-            self._try_remove(oldest)
-            total -= size
+        """片方の収集が、もう片方のオンポリシー軌跡を消さない。"""
+        for source in SOURCES:
+            paths = self.list_paths(source)
+            while len(paths) > self.max_episodes:
+                oldest = paths.pop(0)
+                self._try_remove(oldest)
+            total = sum(os.path.getsize(path) for path in paths if os.path.isfile(path))
+            while paths and total > self.max_bytes:
+                oldest = paths.pop(0)
+                size = os.path.getsize(oldest) if os.path.isfile(oldest) else 0
+                self._try_remove(oldest)
+                total -= size
 
     @staticmethod
     def _try_remove(path: str) -> None:

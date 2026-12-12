@@ -422,7 +422,7 @@ class Fight():
             max_sim_time = self.match_config.get("max_sim_time")
             if max_sim_time is not None:
                 try:
-                    if float(self.env.manager.getElapsedTime()) > float(max_sim_time):
+                    if float(self.env.manager.getElapsedTime()) >= float(max_sim_time):
                         truncateds["__all__"] = True
                         break
                 except Exception:

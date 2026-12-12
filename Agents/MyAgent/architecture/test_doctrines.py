@@ -68,6 +68,35 @@ class DoctrineCatalogTest(unittest.TestCase):
         self.assertEqual(notch.macro.last_intent, "NOTCH")
         self.assertNotEqual(pressed.macro.last_intent, "NOTCH")
 
+    def test_pressing_doctrines_stay_in_and_defenders_do_not(self):
+        from Agents.MyAgent.doctrines import classify_intent
+        from Agents.MyAgent.training.curriculum import CurriculumState, learned_fights_ready
+
+        shared = dict(
+            aggression=0.7,
+            threat=0.1,
+            threat_evade=0.7,
+            engagement=0.1,
+            breaking=True,
+            has_target=True,
+            has_missile=False,
+            slot=0,
+            time=10.0,
+            crank_until=-1.0,
+            withdraw_until=-1.0,
+            k_shoot=0.48,
+            crank_hold_s=6.0,
+            cold_wing=False,
+        )
+        commit_aggression, commit_intent, _, _ = classify_intent(tactic="commit", **shared)
+        beam_aggression, beam_intent, _, _ = classify_intent(tactic="beam", **shared)
+        self.assertEqual(commit_intent, "APPROACH")
+        self.assertGreater(commit_aggression, 0.5)
+        self.assertEqual(beam_intent, "BEAM")
+        self.assertFalse(learned_fights_ready(None))
+        self.assertFalse(learned_fights_ready(CurriculumState(phase="p1_micro")))
+        self.assertTrue(learned_fights_ready(CurriculumState(phase="p5_macro")))
+
     def test_formations_aim_apart_and_altitudes_split(self):
         allies = ("ally-0", "ally-1", "ally-2")
         frame = _wing_frame("wing-3", allies)

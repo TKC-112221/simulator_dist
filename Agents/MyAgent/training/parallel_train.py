@@ -99,6 +99,7 @@ def collector_main(
     phase_hint: str = "collect",
     roster_offset: int = 0,
     rule_league: bool = False,
+    until_done: bool = False,
 ) -> None:
     _limit_torch_threads(1)
     league_source = "rule" if rule_league else source
@@ -117,9 +118,15 @@ def collector_main(
         except Exception as exc:
             print(f"collector doctrine library failed: {type(exc).__name__}: {exc}", flush=True)
     if mode == "offline":
+        # 回数で打ち切ると、BC のあいだに収集が終わり p1 で自己対戦待ちが永久になる。
+        # 学習プロセスと並べるときはカリキュラム完了までスクリプト標的を書き続ける。
         base = _offline_frames(12)
-        for round_index in range(max(offline_rounds, 1)):
+        round_index = 0
+        limit = None if until_done else max(int(offline_rounds), 1)
+        while limit is None or round_index < limit:
             curriculum = load_curriculum(store_root)
+            if curriculum is not None and curriculum.phase == "done":
+                return
             phase = phase_hint
             if curriculum is not None:
                 phase = curriculum.active_subphase()
@@ -128,18 +135,28 @@ def collector_main(
                 if curriculum.phase == "p7" and not rule_league:
                     collector.config.source = "selfplay" if source != "rule" else source
             frames = base
-            if uses_tactical_init(phase):
+            if phase == "p3_micro":
+                frames = [build_evasion_frames(length=4, seed=round_index) for _ in range(4)]
+            elif phase in ("p1_micro", "p2_micro", "p4_micro"):
+                frames = [mutate_frames_for_phase(ep, phase, rng=None) for ep in base]
+            elif phase == "p4b_danger":
+                frames = [
+                    build_evasion_frames(length=4, seed=round_index),
+                    build_evasion_frames(length=4, seed=round_index + 17),
+                    base[0],
+                    base[1 % len(base)],
+                ]
+            elif uses_tactical_init(phase):
                 pool = TacticalPool.ensure(os.path.join(store_root, "tactical_pool.json"))
                 frames = []
                 for index in range(4):
                     scenario = pool.sample()
                     episode = build_offline_episode(scenario, length=3)
                     frames.append(episode or base[index % len(base)])
-            elif phase == "p3_micro" and round_index % 2 == 0:
-                frames = [build_evasion_frames(length=4, seed=round_index) for _ in range(4)]
-            elif phase in ("p2_micro", "p4_micro"):
-                frames = [mutate_frames_for_phase(ep, phase, rng=None) for ep in base]
             collector.collect_offline(frames)
+            round_index += 1
+            if limit is None:
+                time.sleep(0.2)
         return
     collector.config.source = "rule" if rule_league else source
     while True:
@@ -245,13 +262,15 @@ def main():
         num_collectors = max(1, args.num_collectors)
     ctx = mp.get_context("spawn")
     procs = []
+    # 学習と同時の offline は、ミクロ位相に入ったあとも収集を残す。
+    until_done = (not args.collector_only) and args.learner_updates is None and args.mode == "offline"
     if not args.learner_only:
         os.environ["MYAGENT_PIN_THREADS"] = "1"
         for index in range(num_collectors):
             procs.append(
                 ctx.Process(
                     target=collector_main,
-                    args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase, index),
+                    args=(args.store, args.mode, args.source, args.offline_rounds, args.start_phase, index, False, until_done),
                     name=f"collector-{index}",
                 )
             )

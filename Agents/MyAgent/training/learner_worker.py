@@ -19,6 +19,7 @@ from Agents.MyAgent.training.curriculum import (
     CurriculumState,
     apply_freeze,
     advance,
+    apply_micro_follow_gate,
     consider_progress,
     load_curriculum,
     phase_progress_cap,
@@ -150,6 +151,8 @@ class LearnerWorker:
         )
         if loaded_bc:
             self.curriculum.bc_ready = True
+        # 収集側は curriculum.json が無いとマクロ位相でもルール戦に落とす。
+        publish_curriculum(self.config.store_root, self.curriculum)
         self.updates = self.curriculum.global_updates
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.substitute.to(self.device)
@@ -389,6 +392,15 @@ class LearnerWorker:
         if active in ("p0_predictor", "p4b_danger") and float(stats.get("samples", 0.0)) <= 0.0 and not self._at_phase_cap():
             ready = False
             reason = "waiting_labels"
+        ready, reason = apply_micro_follow_gate(
+            active,
+            stats,
+            ready,
+            reason,
+            phase_updates=self.curriculum.phase_updates,
+            budget=self.curriculum.updates_budget(),
+            cap=phase_progress_cap(self.curriculum, self.config.progress_max_updates),
+        )
         self.curriculum = advance(self.curriculum, ready=ready)
         self.updates = self.curriculum.global_updates
         advanced = (

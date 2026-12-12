@@ -42,34 +42,35 @@ class Doctrine:
 
 DOCTRINES: tuple[Doctrine, ...] = (
     Doctrine(
-        "wall_commit", "wall", "commit", 0.55,
+        "wall_commit", "wall", "commit", 0.75,
         "横並びの壁で、中程度の攻撃性のまま一斉に前進して射程で撃つ。",
-        spacing_m=5000.0,
+        spacing_m=5000.0, k_shoot=0.48, k_break=0.12, threat_evade=0.70, n_msl_simul=2,
     ),
     Doctrine(
         "spread_commit", "spread", "commit", 0.70,
         "間隔の広い横隊。被弾を分けつつ、各自が正面の敵へ進む。",
-        spacing_m=14000.0, threat_evade=0.40,
+        spacing_m=14000.0, k_shoot=0.48, threat_evade=0.65, n_msl_simul=2,
     ),
     Doctrine(
         "trail_cover", "trail", "mutual", 0.45,
         "先頭が射撃し、後続は間隔を空けて別目標をカバーする。",
-        trail_m=9000.0, spacing_m=1500.0, split_targets=True, k_shoot=0.30,
+        trail_m=9000.0, spacing_m=1500.0, split_targets=True, k_shoot=0.42, threat_evade=0.60,
     ),
     Doctrine(
         "echelon_flank", "echelon", "flank", 0.65,
         "斜めの梯団で外側から入り、近づいてから内側へ巻く。",
-        spacing_m=7000.0, trail_m=5000.0, flank_deg=40.0, k_shoot=0.28,
+        spacing_m=7000.0, trail_m=5000.0, flank_deg=40.0, k_shoot=0.42, threat_evade=0.60,
     ),
     Doctrine(
         "high_low_split", "high_low", "commit", 0.60,
         "偶数機は高く、奇数機は低く。高度を分けて同じ目標方面へ進む。",
         spacing_m=4000.0, altitude_split_m=3500.0, h_normal=11000.0,
+        k_shoot=0.48, threat_evade=0.65, n_msl_simul=2,
     ),
     Doctrine(
         "pincer_bracket", "pincer", "bracket", 0.85,
         "大きく開いて挟み、左右で別の敵を狙う。",
-        spacing_m=18000.0, split_targets=True, k_shoot=0.35, threat_evade=0.55,
+        spacing_m=18000.0, split_targets=True, k_shoot=0.45, threat_evade=0.70, n_msl_simul=2,
     ),
     Doctrine(
         "banzai_merge", "wall", "banzai", 1.0,
@@ -106,7 +107,7 @@ DOCTRINES: tuple[Doctrine, ...] = (
     Doctrine(
         "low_ingress", "low", "commit", 0.85,
         "低い高度で壁形のまま入り、回避高度も低めに取る。",
-        spacing_m=5000.0, h_normal=5500.0, h_evasion=2500.0, threat_evade=0.55, k_shoot=0.30,
+        spacing_m=5000.0, h_normal=5500.0, h_evasion=2500.0, threat_evade=0.70, k_shoot=0.45, n_msl_simul=2,
     ),
     Doctrine(
         "high_cap_beam", "high", "beam", 0.05,
@@ -117,7 +118,7 @@ DOCTRINES: tuple[Doctrine, ...] = (
     Doctrine(
         "mutual_wall", "wall", "mutual", 0.60,
         "横並びのまま、隣と別の敵を割り当てて同時に処理する。",
-        spacing_m=6000.0, split_targets=True, k_shoot=0.28,
+        spacing_m=6000.0, split_targets=True, k_shoot=0.45, threat_evade=0.65, n_msl_simul=2,
     ),
     Doctrine(
         "aggressive_echelon", "echelon", "banzai", 0.95,
@@ -237,7 +238,8 @@ def classify_intent(
         return -0.15, "DRAG", crank_until, withdraw_until
     if not has_target:
         return 0.2, "ADVANCE", crank_until, withdraw_until
-    if breaking and tactic != "banzai":
+    # 前進する戦術は射程の奥で離脱しない。ビームや狙撃はここで距離を切る。
+    if breaking and tactic not in {"commit", "banzai", "mutual", "flank", "bracket"}:
         return -0.5, "WITHDRAW", crank_until, withdraw_until
     next_crank = crank_until
     next_withdraw = withdraw_until

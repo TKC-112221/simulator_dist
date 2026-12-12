@@ -2506,11 +2506,14 @@ class DangerNet(nn.Module):
         tokens: torch.Tensor | None = None,
         mask: torch.Tensor | None = None,
         scalars: torch.Tensor | None = None,
+        logits: bool = False,
     ) -> torch.Tensor:
         if tokens is None or (isinstance(tokens, torch.Tensor) and tokens.numel() == 0):
             # BC 旧形式: features 全体を使う
             assert features is not None
-            return self.flat_fallback(features)
+            raw, squeeze = self.flat_fallback.pre_activation(features)
+            out = raw if logits else torch.tanh(raw)
+            return out.reshape(-1) if squeeze else out
         if scalars is None:
             assert features is not None
             scalars = features
@@ -2519,7 +2522,8 @@ class DangerNet(nn.Module):
         if pooled.dim() == 1:
             pooled = pooled.unsqueeze(0).expand(scalars.shape[0], -1)
         body = torch.cat((pooled, self.scalar(scalars)), dim=-1)
-        out = torch.tanh(self.head(body))
+        raw = self.head(body)
+        out = raw if logits else torch.tanh(raw)
         return out.reshape(-1) if squeeze or out.numel() == 1 else out
 
 

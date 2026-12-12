@@ -58,6 +58,27 @@ class MissileDefeatInput:
     los_rate_rad_s: float = 0.0
 
 
+def action_follow_errors(desired_direction, desired_speed, reference_velocity) -> tuple[float, float]:
+    """復号した操作と、命令速度ベクトルの差。戻り値は方位誤差(rad)と速度誤差(m/s)。"""
+    desired = np.asarray(desired_direction, dtype=np.float64).reshape(-1)
+    desired_norm = float(np.linalg.norm(desired))
+    desired = desired / desired_norm if desired_norm > 1e-8 else np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    reference = np.asarray(reference_velocity, dtype=np.float64).reshape(-1)
+    commanded = float(np.linalg.norm(reference))
+    if commanded < 1e-6:
+        heading = 0.0
+    else:
+        heading = float(np.arccos(np.clip(np.dot(desired, reference / commanded), -1.0, 1.0)))
+    return heading, abs(float(desired_speed) - commanded)
+
+
+def follow_match_reward(heading_rad: float, speed_error_mps: float) -> float:
+    """大きな速度誤差でも傾きが残る追従点。120m/s の外れを 30m/s スケールで潰さない。"""
+    alignment = math.exp(-abs(float(heading_rad)))
+    speed = max(0.0, 1.0 - abs(float(speed_error_mps)) / 150.0)
+    return alignment + speed
+
+
 def obedience_reward(distance_m: float, heading_error_rad: float, speed_error_mps: float) -> float:
     distance = max(float(distance_m), 0.0)
     proximity = math.exp(-distance / 5000.0)

@@ -33,6 +33,11 @@ FINETUNE_SUBPHASES: tuple[str, ...] = (
     "p6_hindsight",
 )
 
+# 復号した操作が命令にこれだけ近ければ、ミクロのステージを進めてよい。
+MICRO_FOLLOW_PHASES: tuple[str, ...] = ("p1_micro", "p2_micro", "p3_micro", "p4_micro")
+MICRO_HEADING_GATE_DEG = 15.0
+MICRO_SPEED_GATE_MPS = 20.0
+
 # 更新してよいコンポーネント名（LearnedSubstitute の属性）
 FREEZE_MAP: dict[str, frozenset[str]] = {
     "bc": frozenset({"predictor", "danger_model", "macro", "micro", "critic"}),
@@ -61,6 +66,14 @@ DEFAULT_UPDATES: dict[str, int] = {
 }
 
 DEFAULT_FINETUNE_STEPS = 10
+
+# スクリプト標的でミクロが終わるまで、シミュレータには学習重みを出さない。
+LEARNED_FIGHT_PHASES = frozenset({"p5_macro", "p6_hindsight", "p7"})
+
+
+def learned_fights_ready(state: CurriculumState | None) -> bool:
+    """マクロ位相に入ってから、学習側を試合に出す。"""
+    return state is not None and state.phase in LEARNED_FIGHT_PHASES
 
 
 @dataclass
@@ -158,12 +171,57 @@ def stage_metric(phase: str, stats: dict) -> tuple[float | None, bool]:
         if key not in stats:
             return None, False
         return float(stats[key]), False
+    if phase in MICRO_FOLLOW_PHASES and "follow_heading_deg" in stats and "follow_speed_mps" in stats:
+        heading = float(stats["follow_heading_deg"]) / MICRO_HEADING_GATE_DEG
+        speed = float(stats["follow_speed_mps"]) / MICRO_SPEED_GATE_MPS
+        return heading + speed, False
     if phase in ("p1_micro", "p2_micro", "p3_micro", "p4_micro", "p5_macro", "p6_hindsight"):
         if "mean_return" in stats:
             return float(stats["mean_return"]), True
         if "value_loss" in stats:
             return float(stats["value_loss"]), False
     return None, False
+
+
+def micro_follow_met(stats: dict) -> bool | None:
+    """追従誤差が測れていなければ None。方位 15° 以内かつ速度 20m/s 以内で True。"""
+    if "follow_heading_deg" not in stats or "follow_speed_mps" not in stats:
+        return None
+    try:
+        heading = float(stats["follow_heading_deg"])
+        speed = float(stats["follow_speed_mps"])
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(heading) or not math.isfinite(speed):
+        return None
+    return heading <= MICRO_HEADING_GATE_DEG and speed <= MICRO_SPEED_GATE_MPS
+
+
+def apply_micro_follow_gate(
+    phase: str,
+    stats: dict,
+    ready: bool | None,
+    reason: str,
+    *,
+    phase_updates: int,
+    budget: int,
+    cap: int,
+) -> tuple[bool | None, str]:
+    """回数や頭打ちだけでミクロを終えない。上限まで命令追従を待つ。"""
+    if phase not in MICRO_FOLLOW_PHASES:
+        return ready, reason
+    try:
+        samples = float(stats.get("samples", 0.0))
+    except (TypeError, ValueError):
+        samples = 0.0
+    if samples <= 0.0 or micro_follow_met(stats) is not False:
+        return ready, reason
+    if phase_updates + 1 >= max(int(cap), 1):
+        return True, "cap"
+    past_budget = phase_updates + 1 >= max(int(budget), 1)
+    if ready is True or (ready is None and past_budget):
+        return False, "follow"
+    return ready, reason
 
 
 def _still_improving(previous: float, recent: float, higher: bool, relative_tol: float, abs_tol: float) -> bool:

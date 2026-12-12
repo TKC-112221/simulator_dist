@@ -19,7 +19,7 @@ import torch
 from Agents.MyAgent.agent import LearnedSubstitute
 from Agents.MyAgent.training.bc import BehaviorCloningTrainer, collect_bc_episode_with_features
 from Agents.MyAgent.training.recording import MetricsLogger, TrajectoryBuffer, split_episode_by_team
-from Agents.MyAgent.training.rollout import collect_micro_rl_episode
+from Agents.MyAgent.training.rollout import collect_macro_rl_episode, collect_micro_rl_episode
 from Agents.MyAgent.training.outcomes import stamp_terminal
 from Agents.MyAgent.training.runtime_sink import FightEpisodeSink, install_sink
 from Agents.MyAgent.training.shared_buffer import SharedReplayStore, _subsample_steps
@@ -30,6 +30,10 @@ from Agents.MyAgent.training.tactical_init import (
     set_opening_aggressiveness,
     uses_tactical_init,
 )
+
+
+# 時間内に勝負がつく側。毎試合、どちらかがこのどちらかになる。
+CLOSING_DOCTRINES = ("spread_commit", "drag_bait")
 
 
 @dataclass
@@ -79,6 +83,7 @@ class EpisodeCollector:
         written = 0
         episodes = frame_episodes if count is None else frame_episodes[:count]
         micro_phases = {"p1_micro", "p2_micro", "p3_micro", "p4_micro"}
+        macro_phases = {"p5_macro", "p6_hindsight"}
         for index, frames in enumerate(episodes):
             path, version = self.store.latest_checkpoint()
             buffer = TrajectoryBuffer(keep_last=8)
@@ -100,10 +105,31 @@ class EpisodeCollector:
                     policy_version=version or "learner",
                     source="selfplay",
                 )
+            elif phase in macro_phases and path:
+                substitute = LearnedSubstitute()
+                try:
+                    blob = torch.load(path, map_location="cpu", weights_only=False)
+                    substitute.load_state_dict(blob["state_dict"])
+                except Exception:
+                    substitute = trainer.substitute
+                episode = collect_macro_rl_episode(
+                    substitute,
+                    frames,
+                    buffer,
+                    episode_id,
+                    phase=phase,
+                    policy_version=version or "learner",
+                    source="selfplay",
+                )
             else:
                 episode = collect_bc_episode_with_features(trainer, frames, buffer, episode_id)
-                episode.source = "rule"
-                episode.policy_version = "rule-teacher"
+                if phase == "p4b_danger":
+                    # 危険度位相は接近弾のラベルをオンポリシー枠へ残す。ルール見本に混ぜると埋もれる。
+                    episode.source = "selfplay"
+                    episode.policy_version = "danger-teacher"
+                else:
+                    episode.source = "rule"
+                    episode.policy_version = "rule-teacher"
             episode.phase = phase
             episode.meta.update({"collector": "offline", "checkpoint": path or ""})
             self.store.add_episode(episode)
@@ -113,15 +139,25 @@ class EpisodeCollector:
     def collect_fight_once(self) -> str | None:
         """Fight を 1 試合回して共有バッファへ書く。ASRCAISim が無い環境では None。"""
         try:
-            from src.fight import Fight
-            from src.utils import make_match_info
-            from src.validator import BaseValidator
-        except Exception:
+            Fight, make_match_info, BaseValidator = self._import_fight()
+        except Exception as exc:
+            # ホストの Python にはシミュレータが無く、ここで黙って返すと
+            # 学習側は自己対戦 0 件のまま待ち続ける。
+            self._note_simulator_unavailable(exc)
             return None
+
+        if not self.config.rule_league:
+            # フル試合の前に、ミクロ位相のスクリプト標的を書いておく。試合が落ちても残る。
+            self._collect_scripted_micro()
 
         checkpoint, version = self.store.latest_checkpoint()
         source = self.config.source
-        if source == "selfplay" and not checkpoint:
+        if source == "selfplay" and not self._learned_fights_ready():
+            # ミクロがスクリプト標的を終えるまで、試合はルール同士にする。
+            source = "rule"
+            version = "rule-teacher"
+            checkpoint = None
+        elif source == "selfplay" and not checkpoint:
             # 学習重みがまだ無いときはルール収集に落とす
             source = "rule"
             version = "rule-teacher"
@@ -224,11 +260,26 @@ class EpisodeCollector:
             winner, detail = fighting.run(False)
             episode = sink.finish()
             sim_seconds = self._episode_sim_seconds(episode, detail)
-            if sim_seconds > float(self.config.max_match_seconds):
+            # 上限ちょうどで切った試合は残す。大きく超えたものだけ捨てる。
+            if sim_seconds > float(self.config.max_match_seconds) + 1.5:
                 if matchup_key:
                     self._mark_matchup_done(matchup_key, reason="overtime", seconds=sim_seconds)
                 self._note(
                     "discard_overtime",
+                    source=source,
+                    winner=str(winner),
+                    seconds=float(sim_seconds),
+                    limit=float(self.config.max_match_seconds),
+                    matchup=matchup_key,
+                    steps=float(len(episode.steps) if episode is not None else 0),
+                )
+                return None
+            # 時間切れの引き分けは勝敗が無い。バッファを埋め、自己対戦の枠を待たせない。
+            if str(winner) == "Draw" and sim_seconds >= float(self.config.max_match_seconds) - 1.5:
+                if matchup_key:
+                    self._mark_matchup_done(matchup_key, reason="draw", seconds=sim_seconds)
+                self._note(
+                    "discard_draw",
                     source=source,
                     winner=str(winner),
                     seconds=float(sim_seconds),
@@ -301,8 +352,6 @@ class EpisodeCollector:
             install_sink(None)
             self._clear_roster_env()
             clear_opening_aggressiveness()
-        if not self.config.rule_league:
-            self._collect_scripted_micro()
         return path
 
     def collect_doctrine_library(self) -> int:
@@ -454,18 +503,21 @@ class EpisodeCollector:
 
         names = doctrine_names()
         count = len(names)
-        featured = names[(cursor // 2) % count]
-        other = names[((cursor // 2) + count // 2) % count]
+        other = names[(cursor // 2) % count]
+        closer = CLOSING_DOCTRINES[(cursor // 2) % len(CLOSING_DOCTRINES)]
+        if other == closer:
+            closer = CLOSING_DOCTRINES[(CLOSING_DOCTRINES.index(closer) + 1) % len(CLOSING_DOCTRINES)]
         situation = situation_by_index(cursor)
         learner_is_red = cursor % 2 == 0
         learner_color = "Red" if learner_is_red else "Blue"
         opponent_color = "Blue" if learner_is_red else "Red"
+        # 自己対戦の相手は、距離を詰めて勝負がつく側。ルール同士も片側は同じ。
         if learner_is_red:
-            red_name, blue_name = other, featured
+            red_name, blue_name = other, closer
         else:
-            red_name, blue_name = featured, other
+            red_name, blue_name = closer, other
         return {
-            "doctrine": featured,
+            "doctrine": closer,
             "other": other,
             "learner_color": learner_color,
             "opponent_color": opponent_color,
@@ -610,6 +662,34 @@ class EpisodeCollector:
             print(f"collector event={event} phase={self.config.phase} {detail}".rstrip(), flush=True)
         except Exception:
             return
+
+    def _import_fight(self):
+        from src.fight import Fight
+        from src.utils import make_match_info
+        from src.validator import BaseValidator
+
+        return Fight, make_match_info, BaseValidator
+
+    def _note_simulator_unavailable(self, exc: BaseException) -> None:
+        message = f"{type(exc).__name__}: {exc}"
+        now = time.time()
+        if (
+            getattr(self, "_sim_unavailable", None) == message
+            and now - float(getattr(self, "_sim_unavailable_at", 0.0)) < 30.0
+        ):
+            return
+        self._sim_unavailable = message
+        self._sim_unavailable_at = now
+        self._note("simulator_unavailable", error=message)
+
+    def _learned_fights_ready(self) -> bool:
+        from Agents.MyAgent.training.curriculum import LEARNED_FIGHT_PHASES, learned_fights_ready, load_curriculum
+
+        state = load_curriculum(self.config.store_root)
+        if state is not None:
+            return learned_fights_ready(state)
+        # 学習側が curriculum.json を書く前でも、開始位相がマクロなら自己対戦を始める。
+        return self.config.phase in LEARNED_FIGHT_PHASES
 
     def _collect_scripted_micro(self) -> None:
         """P1–P4 はフル対戦の前に、行動が次状態へ効く短い軌道も積む。"""
